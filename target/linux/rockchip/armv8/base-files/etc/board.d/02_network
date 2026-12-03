@@ -61,6 +61,9 @@ rockchip_setup_interfaces()
 		ucidef_set_interfaces_lan_wan 'eth1 eth2 eth3' 'eth0'
 		ucidef_set_interface "wwan" device "usb4g" metric "100" protocol "none"
 		;;
+	linkfog,ala1)
+		ucidef_set_interfaces_lan_wan 'eth1 eth2 eth3' 'eth0'
+		;;
 	hinlink,opc-h68k|\
 	lunzn,fastrhino-r68s|\
 	lyt,t68m|\
@@ -129,6 +132,7 @@ rockchip_setup_macs()
 	friendlyarm,nanopi-r2c|\
 	friendlyarm,nanopi-r2s|\
 	hinlink,h28k|\
+	linkfog,ala1|\
 	linkease,easepi-r1|\
 	lunzn,fastrhino-r66s|\
 	lunzn,fastrhino-r68s)

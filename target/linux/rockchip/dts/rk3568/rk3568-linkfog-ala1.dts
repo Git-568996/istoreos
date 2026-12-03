@@ -12,6 +12,27 @@
 	aliases {
 		ethernet2 = &pcie_eth2;
 		ethernet3 = &pcie_eth3;
+		led-boot = &red_led;
+		led-failsafe = &red_led;
+		led-running = &status_led;
+		led-upgrade = &status_led;
+	};
+
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xfe660000 console=ttyFIQ0 root=PARTUUID=614e0000-0000 rw rootwait";
+		stdout-path = "serial2:1500000n8";
+	};
+
+	fiq-debugger {
+		compatible = "rockchip,fiq-debugger";
+		rockchip,serial-id = <2>;
+		rockchip,wake-irq = <0>;
+		rockchip,irq-mode-enable = <1>;
+		rockchip,baudrate = <1500000>;
+		interrupts = <GIC_SPI 252 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&uart2m0_xfer>;
+		status = "okay";
 	};
 
 	vcc3v3_25g: regulator-vcc3v3-25g {
@@ -28,11 +49,13 @@
 		pinctrl-0 = <&status_led_pin &red_led_pin>;
 
 		status_led {
+			label = "green:status";
 			gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
 			linux,default-trigger = "heartbeat";
 		};
 
 		red_led: led-red {
+			label = "red:status";
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_STATUS;
 			gpios = <&gpio2 RK_PD7 GPIO_ACTIVE_HIGH>;
@@ -40,6 +63,10 @@
 	};
 
 	adc-keys {
+		compatible = "adc-keys";
+		io-channels = <&saradc 0>;
+		io-channel-names = "buttons";
+		keyup-threshold-microvolt = <1800000>;
 		poll-interval = <100>;
 
 		key-vol-up {
@@ -96,16 +123,32 @@
 
 &pcie2x1 {
 	reset-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_HIGH>;
-	vpcie3v3-supply = <&vcc3v3_25g>;
+	vpcie3v3-supply = <&vcc3v3_sys>;
+	/delete-node/ pcie@00;
 };
 
 &pcie3x1 {
-	reset-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+	reset-gpios = <&gpio3 RK_PC3 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc3v3_25g>;
 };
 
 &pcie3x2 {
-	status = "disabled";
+	reset-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_25g>;
+	status = "okay";
+
+	pcie@0,0 {
+		reg = <0x00200000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		pcie_eth3: pcie-eth@20,0 {
+			compatible = "pci10ec,8125";
+			reg = <0x000000 0 0 0 0>;
+			realtek,led-data = <0 0 0x200 0x02b>;
+			realtek,led-feature = /bits/ 8 <0xc0>;
+		};
+	};
 };
 
 &pinctrl {
