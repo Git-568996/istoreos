@@ -47,6 +47,11 @@ jobs:
           CONFIG_PACKAGE_kmod-r8169=m
           CONFIG_PACKAGE_kmod-nvme=m
           CONFIG_PACKAGE_kmod-button-hotplug=m
+          # CONFIG_PACKAGE_u-boot-easepi-rk3528 is not set
+          # CONFIG_PACKAGE_u-boot-easepi-rk3568 is not set
+          # CONFIG_PACKAGE_u-boot-easepi-rk3568-rk809 is not set
+          # CONFIG_PACKAGE_u-boot-generic-rk3576 is not set
+          # CONFIG_PACKAGE_u-boot-easepi-rk3588 is not set
           EOF
           make defconfig
 
