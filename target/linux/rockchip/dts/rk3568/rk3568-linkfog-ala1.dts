@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+
+/dts-v1/;
+
+#include <rockchip/rk3568-easepi-r1.dts>
+#include "rk3568-ip.dtsi"
+#include "rk3568-ip-rk809.dtsi"
+#include "rk3568-ramoops.dtsi"
+
+/ {
+	compatible = "linkfog,ala1", "rockchip,rk3568";
+	model = "Linkfog ALA1";
+	eth_order = "fe010000.ethernet,fe2a0000.ethernet,0001:*1:00.0,0000:01:00.0";
+
+	aliases {
+		ethernet2 = &pcie_eth2;
+		ethernet3 = &pcie_eth3;
+	};
+
+	vcc3v3_25g: regulator-vcc3v3-25g {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc3v3_25g";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&vcc3v3_sys>;
+	};
+
+	gpio-leds {
+		pinctrl-0 = <&status_led_pin &red_led_pin>;
+
+		status_led {
+			gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+		};
+
+		red_led: led-red {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio2 RK_PD7 GPIO_ACTIVE_HIGH>;
+		};
+	};
+
+	adc-keys {
+		poll-interval = <100>;
+
+		key-vol-up {
+			label = "volume up";
+			linux,code = <KEY_VOLUMEUP>;
+			press-threshold-microvolt = <1750>;
+		};
+
+		key-vol-down {
+			label = "volume down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			press-threshold-microvolt = <296700>;
+		};
+
+		key-menu {
+			label = "menu";
+			linux,code = <KEY_MENU>;
+			press-threshold-microvolt = <983100>;
+		};
+
+		key-back {
+			label = "back";
+			linux,code = <KEY_BACK>;
+			press-threshold-microvolt = <1301500>;
+		};
+	};
+};
+
+&gmac0 {
+	snps,reset-gpio = <&gpio2 RK_PD5 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 15000 50000>;
+};
+
+&gmac1 {
+	snps,reset-gpio = <&gpio2 RK_PD3 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 15000 50000>;
+};
+
+&rgmii_phy0 {
+	compatible = "ethernet-phy-id001c.c916", "ethernet-phy-ieee802.3-c22";
+	reg = <0>;
+	realtek,led-data = <0x6c0b>;
+	/delete-property/ reset-gpios;
+};
+
+&rgmii_phy1 {
+	compatible = "ethernet-phy-id001c.c916", "ethernet-phy-ieee802.3-c22";
+	reg = <0>;
+	realtek,led-data = <0x6c0b>;
+	/delete-property/ reset-gpios;
+};
+
+&pcie2x1 {
+	reset-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_25g>;
+
+	pcie@00 {
+		reg = <0x00000000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		pcie_eth3: pcie-eth@00,0 {
+			compatible = "pci10ec,8125";
+			reg = <0x000000 0 0 0 0>;
+			realtek,led-data = <0 0 0x200 0x02b>;
+			realtek,led-feature = /bits/ 8 <0xc0>;
+		};
+	};
+};
+
+&pcie3x1 {
+	reset-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
+	vpcie3v3-supply = <&vcc3v3_25g>;
+
+	pcie@10 {
+		reg = <0x00100000 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		pcie_eth2: pcie-eth@10,0 {
+			compatible = "pci10ec,8125";
+			reg = <0x000000 0 0 0 0>;
+			realtek,led-data = <0 0 0x200 0x02b>;
+			realtek,led-feature = /bits/ 8 <0xc0>;
+		};
+	};
+};
+
+&pcie3x2 {
+	status = "disabled";
+};
+
+&pinctrl {
+	&eth_phy0_reset_pin {
+		rockchip,pins = <2 RK_PD5 RK_FUNC_GPIO &pcfg_pull_up>;
+	};
+
+	&eth_phy1_reset_pin {
+		rockchip,pins = <2 RK_PD3 RK_FUNC_GPIO &pcfg_pull_up>;
+	};
+
+	&status_led_pin {
+		rockchip,pins = <0 RK_PB7 RK_FUNC_GPIO &pcfg_pull_none>;
+	};
+
+	gpio-leds {
+		red_led_pin: red-led-pin {
+			rockchip,pins = <2 RK_PD7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};

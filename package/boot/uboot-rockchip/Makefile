@@ -264,6 +264,14 @@ define U-Boot/rk3568/Default
   TPL:=rk3568_ddr_1560MHz_v1.23.bin
 endef
 
+define U-Boot/linkfog-ala1-rk3568
+  $(U-Boot/rk3568/Default)
+  DEPENDS:=
+  NAME:=Linkfog ALA1
+  BUILD_DEVICES:= \
+    linkfog_ala1
+endef
+
 define U-Boot/easepi-rk3568
   $(U-Boot/rk3568/Default)
   NAME:=Easepi RK3568
@@ -494,6 +502,7 @@ UBOOT_TARGETS := \
   radxa-cm3-io-rk3566 \
   radxa-zero-3-rk3566 \
   rock-3c-rk3566 \
+  linkfog-ala1-rk3568 \
   easepi-rk3568 \
   easepi-rk3568-rk809 \
   bpi-r2-pro-rk3568 \
@@ -530,12 +539,24 @@ UBOOT_MAKE_FLAGS += \
   $(if $(TPL),ROCKCHIP_TPL=$(STAGING_DIR_IMAGE)/$(TPL))
 
 define Build/Configure
+ifneq ($(filter linkfog-ala1-rk3568,$(BUILD_VARIANT)),)
+else
 	$(call Build/Configure/U-Boot)
 
 ifneq ($(filter %rk3576,$(BUILD_VARIANT)),)
 	$(TARGET_CC) -nostdlib -ffreestanding -Os -S -o $(PKG_BUILD_DIR)/rk3576-boost.S $(PKG_BUILD_DIR)/rk3576-boost.c
 	$(TARGET_CROSS)as -o $(PKG_BUILD_DIR)/rk3576-boost.o $(PKG_BUILD_DIR)/rk3576-boost.S
 	$(TARGET_CROSS)objcopy -O binary -j .text $(PKG_BUILD_DIR)/rk3576-boost.o $(PKG_BUILD_DIR)/rk3576-boost.bin
+endif
+endif
+endef
+
+define Build/Compile
+ifneq ($(filter linkfog-ala1-rk3568,$(BUILD_VARIANT)),)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(CP) $(CURDIR)/files/linkfog-ala1-u-boot-rockchip.bin $(PKG_BUILD_DIR)/u-boot-rockchip.bin
+else
+	$(call Build/Compile/U-Boot)
 endif
 endef
 
