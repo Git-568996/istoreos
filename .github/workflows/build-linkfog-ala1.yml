@@ -5,9 +5,15 @@ on:
   push:
     branches:
       - linkfog-ala1
+  schedule:
+    - cron: "17 2 * * *"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: linkfog-ala1-build
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -17,8 +23,41 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: linkfog-ala1
+          fetch-depth: 0
+
+      - name: Sync upstream
+        id: sync
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote get-url upstream >/dev/null 2>&1 || \
+            git remote add upstream https://github.com/istoreos/istoreos.git
+          git fetch --no-tags upstream \
+            +refs/heads/istoreos-25.12:refs/remotes/upstream/istoreos-25.12
+          upstream_sha=$(git rev-parse refs/remotes/upstream/istoreos-25.12)
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream $upstream_sha is already included."
+          else
+            git merge --no-edit "$upstream_sha"
+            git push origin HEAD:refs/heads/linkfog-ala1
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Merged upstream $upstream_sha."
+          fi
+
+      - name: Decide whether to build
+        id: gate
+        run: |
+          if [[ "${{ github.event_name }}" != "schedule" || "${{ steps.sync.outputs.changed }}" == "true" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Install build dependencies
+        if: steps.gate.outputs.should_build == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -30,11 +69,13 @@ jobs:
             xz-utils zstd time
 
       - name: Update and install feeds
+        if: steps.gate.outputs.should_build == 'true'
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Configure Linkfog ALA1
+        if: steps.gate.outputs.should_build == 'true'
         run: |
           cat > .config <<'EOF'
           CONFIG_TARGET_rockchip=y
@@ -47,18 +88,15 @@ jobs:
           CONFIG_PACKAGE_kmod-r8169=m
           CONFIG_PACKAGE_kmod-nvme=m
           CONFIG_PACKAGE_kmod-button-hotplug=m
-          # CONFIG_PACKAGE_u-boot-easepi-rk3528 is not set
-          # CONFIG_PACKAGE_u-boot-easepi-rk3568 is not set
-          # CONFIG_PACKAGE_u-boot-easepi-rk3568-rk809 is not set
-          # CONFIG_PACKAGE_u-boot-generic-rk3576 is not set
-          # CONFIG_PACKAGE_u-boot-easepi-rk3588 is not set
           EOF
           make defconfig
 
       - name: Build firmware
+        if: steps.gate.outputs.should_build == 'true'
         run: make -j"$(nproc)" V=s
 
       - name: Upload firmware
+        if: steps.gate.outputs.should_build == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: linkfog-ala1-istoreos
