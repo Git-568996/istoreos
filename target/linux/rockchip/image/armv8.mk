@@ -38,7 +38,8 @@ define Device/linkfog_ala1
   DEVICE_MODEL := ALA1
   DEVICE_DTS := rk3568/rk3568-linkfog-ala1
   DEVICE_DTS_DIR := ../dts
-  KERNEL = kernel-bin | lzma | fit lzma $$(KDIR)/image-rk3568-linkfog-ala1.dtb
+  KERNEL := kernel-bin
+  IMAGE/sysupgrade.img.gz = boot-common-legacy | boot-script-legacy | pine64-img | gzip | append-metadata
   KERNEL_LOADADDR := 0x02000000
   UBOOT_DEVICE_NAME := linkfog-ala1-rk3568
   DEVICE_PACKAGES := blkdiscard block-mount kmod-button-hotplug kmod-nvme kmod-r8169

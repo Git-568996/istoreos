@@ -32,6 +32,7 @@
 
 		status_led {
 			gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
+			linux,default-trigger = "heartbeat";
 		};
 
 		red_led: led-red {
