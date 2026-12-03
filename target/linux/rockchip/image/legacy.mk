@@ -88,6 +88,17 @@ $(call Device/Legacy/rk3568,$(1))
 endef
 TARGET_DEVICES += easepi_r1
 
+define Device/linkfog_ala1
+$(call Device/Legacy/rk3568,$(1))
+  DEVICE_VENDOR := Linkfog
+  DEVICE_MODEL := ALA1
+  DEVICE_DTS := rk3568/rk3568-linkfog-ala1
+  KERNEL_LOADADDR := 0x02000000
+  UBOOT_DEVICE_NAME := linkfog-ala1-rk3568
+  DEVICE_PACKAGES += blkdiscard block-mount kmod-button-hotplug kmod-r8169 kmod-nvme
+endef
+TARGET_DEVICES += linkfog_ala1
+
 define Device/easepi_r1-lite
 $(call Device/Legacy/rk3568,$(1))
   DEVICE_VENDOR := EasePi
