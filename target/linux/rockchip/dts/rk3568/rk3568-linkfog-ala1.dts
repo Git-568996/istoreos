@@ -2,10 +2,7 @@
 
 /dts-v1/;
 
-#include <rockchip/rk3568-easepi-r1.dts>
-#include "rk3568-ip.dtsi"
-#include "rk3568-ip-rk809.dtsi"
-#include "rk3568-ramoops.dtsi"
+#include "rk3568-easepi-r1.dts"
 
 / {
 	compatible = "linkfog,ala1", "rockchip,rk3568";
@@ -100,37 +97,11 @@
 &pcie2x1 {
 	reset-gpios = <&gpio3 RK_PC1 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc3v3_25g>;
-
-	pcie@00 {
-		reg = <0x00000000 0 0 0 0>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-
-		pcie_eth3: pcie-eth@00,0 {
-			compatible = "pci10ec,8125";
-			reg = <0x000000 0 0 0 0>;
-			realtek,led-data = <0 0 0x200 0x02b>;
-			realtek,led-feature = /bits/ 8 <0xc0>;
-		};
-	};
 };
 
 &pcie3x1 {
 	reset-gpios = <&gpio3 RK_PC4 GPIO_ACTIVE_HIGH>;
 	vpcie3v3-supply = <&vcc3v3_25g>;
-
-	pcie@10 {
-		reg = <0x00100000 0 0 0 0>;
-		#address-cells = <3>;
-		#size-cells = <2>;
-
-		pcie_eth2: pcie-eth@10,0 {
-			compatible = "pci10ec,8125";
-			reg = <0x000000 0 0 0 0>;
-			realtek,led-data = <0 0 0x200 0x02b>;
-			realtek,led-feature = /bits/ 8 <0xc0>;
-		};
-	};
 };
 
 &pcie3x2 {
