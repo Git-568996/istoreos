@@ -392,12 +392,16 @@ jobs:
           cp ala-boot/boot.cmd "$diag/"
           mkimage -A arm -O linux -T script -C none -a 0 -e 0 -n 'Linkfog ALA1' -d ala-boot/boot.cmd ala-boot/boot.scr
           dumpimage -l ala-boot/boot.scr
-          ./staging_dir/host/bin/make_ext4fs -J -L BOOT -l 134217728 ala-boot.ext4 ala-boot
-          e2fsck -fn ala-boot.ext4
+          # Build a fresh 128 MiB, non-journaled ext4 with e2fsprogs. The previous
+          # make_ext4fs left inode-bitmap padding unset on a single block group.
+          test ! -e ala-boot-v3.ext4 && test ! -L ala-boot-v3.ext4 || exit 1
+          mke2fs -q -t ext4 -b 4096 -m 0 -L BOOT -O ^has_journal,^64bit,^metadata_csum,^metadata_csum_seed,^orphan_file -d ala-boot ala-boot-v3.ext4 32768
+          test "$(stat -c %s ala-boot-v3.ext4)" = 134217728
+          e2fsck -fn ala-boot-v3.ext4 2>&1 | tee "$diag/boot-fsck.txt"
           mkdir -p check
           for file in Image boot.scr boot.cmd "$dtb"; do
               copy="check/${file##*/}"
-              debugfs -R "dump /$file $copy" ala-boot.ext4
+              debugfs -R "dump /$file $copy" ala-boot-v3.ext4
               cmp "ala-boot/$file" "$copy"
           done
           cat > build-gpt.py <<'PYTHON'
@@ -494,7 +498,7 @@ jobs:
           PYTHON
           name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs
           img="$name.img"
-          python3 build-gpt.py "$img" "$ub" ala-boot.ext4 "$root" | tee "$diag/layout.txt"
+          python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
           sgdisk -p "$img" | tee -a "$diag/layout.txt"
           sgdisk -v "$img" | tee "$diag/gpt-check.txt"
           grep -q 'No problems found' "$diag/gpt-check.txt"
