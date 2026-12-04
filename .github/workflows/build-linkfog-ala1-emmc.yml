@@ -269,6 +269,10 @@ jobs:
               test "$(git -C "feeds/$name" rev-parse HEAD)" = "${spec##*^}"
           done < feeds.conf
           ./scripts/feeds install -a
+          # This optional LuCI frontend selects a virtual WeeChat provider recursively.
+          # Unlink only the unused frontend in this disposable source checkout.
+          wee=package/feeds/luci/luci-app-weechat
+          if [[ -L $wee ]]; then unlink "$wee"; fi
           cat > .config <<'CONFIG'
           CONFIG_TARGET_rockchip=y
           CONFIG_TARGET_rockchip_armv8=y
@@ -285,6 +289,10 @@ jobs:
           CONFIG_PACKAGE_block-mount=y
           CONFIG_PACKAGE_luci=y
           CONFIG_PACKAGE_luci-mod-admin-full=y
+          CONFIG_PACKAGE_xz-utils=y
+          CONFIG_PACKAGE_xz=y
+          CONFIG_PACKAGE_tar=y
+          CONFIG_PACKAGE_luci-lib-taskd=y
           CONFIG_PACKAGE_luci-app-store=y
           CONFIG_PACKAGE_luci-theme-argon=y
           CONFIG_PACKAGE_uhttpd=y
@@ -292,10 +300,12 @@ jobs:
           CONFIG_LUCI_LANG_zh_Hans=y
           CONFIG
           make defconfig
+          grep -A24 -E '^[[:space:]]*(menu)?config PACKAGE_(luci-app-store|tar|xz|luci-lib-taskd)$' tmp/.config-package.in > "$diag/store-depends.txt" || true
           cp .config "$diag/dot-config.txt"
           ./scripts/diffconfig.sh > "$diag/diffconfig.txt"
           for item in TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y TARGET_KERNEL_PARTSIZE=128 \
                       TARGET_ROOTFS_PARTSIZE=512 TARGET_ROOTFS_SQUASHFS=y PACKAGE_kmod-r8169=y \
+                      PACKAGE_xz-utils=y PACKAGE_xz=y PACKAGE_tar=y \
                       PACKAGE_kmod-nvme=y PACKAGE_uhttpd=y PACKAGE_luci-app-store=y PACKAGE_luci-mod-admin-full=y; do
               grep -Fxq "CONFIG_$item" .config || { echo "defconfig lost $item"; exit 1; }
           done
