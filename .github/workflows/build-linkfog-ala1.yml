@@ -26,6 +26,7 @@ jobs:
       upstream: ${{ steps.probe.outputs.upstream }}
       changed: ${{ steps.probe.outputs.changed }}
       mirror: ${{ steps.probe.outputs.mirror }}
+      release_changed: ${{ steps.probe.outputs.release_changed }}
     steps:
       - name: Compare the parent with the ALA1 branch and the clean fork branch
         id: probe
@@ -47,6 +48,25 @@ jobs:
             common=$(gh api "$repo/compare/$mirror...$upstream?per_page=1" --jq .merge_base_commit.sha)
             [[ "$common" == "$mirror" ]] || { echo "::error::Mirror has diverged. No forced update."; exit 1; }
           fi
+          # A published 25.12 image may change without a new git commit.
+          # Treat the listing only as a numeric signal, never as build instructions.
+          release_changed=false
+          published=2026112721
+          latest=$(gh api "$repo/releases?per_page=100" --jq '[.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^ala1-[0-9]{14}$")))] | sort_by(.tag_name) | last | .tag_name // empty')
+          if [[ "$latest" =~ ^ala1-[0-9]{14}$ ]]; then
+            gh release download "$latest" --repo "$GITHUB_REPOSITORY" --pattern upstream-release.txt
+            published=$(cat upstream-release.txt)
+            [[ "$published" =~ ^[0-9]{10}$ ]]
+          fi
+          marker=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 30 https://fw.koolcenter.com/iStoreOS/easepi-r1/ |
+            sed -nE 's/.*href="istoreos-25[.]12[.][0-9]+-([0-9]{10})-easepi-r1-squashfs[.]img[.]gz".*/\1/p' | sort -r | sed -n '1p') || marker=
+          if [[ "$marker" =~ ^[0-9]{10}$ ]]; then
+            if [[ "$marker" > "$published" ]]; then release_changed=true; fi
+          else
+            echo "::warning::Official firmware listing unavailable. Continuing the source check."
+          fi
+          echo "Last ALA1 release marker $published, official R1 marker $marker" >> "$GITHUB_STEP_SUMMARY"
+          echo "release_changed=$release_changed" >> "$GITHUB_OUTPUT"
           {
             echo "upstream=$upstream"
             echo "changed=$changed"
@@ -59,13 +79,17 @@ jobs:
             if [[ "$changed" == true ]]; then
               echo "New source detected. A full build and disk verification must succeed before merging."
             else
-              echo "Upstream is already included. No firmware rebuild needed."
+              if [[ "$release_changed" == true ]]; then
+                echo "New official 25.12 firmware publication. Rebuild the integrated ALA1 branch."
+              else
+                echo "No new source or publication detected."
+              fi
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify:
     needs: check
-    if: github.event_name == 'workflow_dispatch' && inputs.verify_checkout && needs.check.outputs.changed == 'false'
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_checkout && needs.check.outputs.changed == 'false' && needs.check.outputs.release_changed == 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -76,6 +100,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/ala1/build-ala1.sh
+            scripts/ala1/test-ota.py
           sparse-checkout-cone-mode: false
       - name: Rehearse the merge with the already integrated parent without pushing
         shell: bash
@@ -85,16 +110,17 @@ jobs:
           ALA1_CHECK_ONLY: '1'
         run: |
           bash scripts/ala1/build-ala1.sh
+          python3 -I scripts/ala1/test-ota.py "$PWD/ala1-src"
           test "$(git -C ala1-src rev-parse HEAD^{tree})" = "$(git rev-parse HEAD^{tree})"
           echo 'Verified source tree and ALA1 loader without a redundant firmware build.' >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: check
-    if: needs.check.outputs.changed == 'true'
+    if: needs.check.outputs.changed == 'true' || needs.check.outputs.release_changed == 'true'
     uses: ./.github/workflows/build-linkfog-ala1-emmc.yml
     with:
       mode: full
-      upstream: ${{ needs.check.outputs.upstream }}
+      upstream: ${{ needs.check.outputs.changed == 'true' && needs.check.outputs.upstream || '' }}
     permissions:
       contents: read
       actions: read

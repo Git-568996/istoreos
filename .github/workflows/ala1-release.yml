@@ -1,0 +1,48 @@
+name: Publish verified ALA1 firmware
+on:
+  workflow_run:
+    workflows: ["Linkfog ALA1 iStoreOS 25.12 eMMC", "ALA1 upstream monitor and verified eMMC build"]
+    types: [completed]
+    branches: [linkfog-ala1]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        type: string
+        required: true
+        description: "Successful ALA1 build run ID"
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: ala1-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'Git-568996/istoreos' &&
+      github.ref == 'refs/heads/linkfog-ala1' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'workflow_dispatch' || github.event.workflow_run.event == 'schedule')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch trusted publisher from the default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            scripts/ala1/release.py
+            scripts/ala1/verify-ala1.py
+      - name: Verify artifact and publish a complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+        run: python3 -I scripts/ala1/release.py "$BUILD_ID"
+
