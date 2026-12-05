@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 export LC_ALL=C TZ=UTC
 umask 022
-# Local builds default to the version that booted on hardware. Actions pins its triggering commit.
-base=${ALA1_BASE_SHA:-f060b96d83de0d5d87f23e03de3779f265e9b284}
+# Local builds use a pinned board source. Actions builds the triggering or candidate revision.
+base=${ALA1_BASE_SHA:-1b603854e6da6064ddf3104f78ff17ce938a8706}
 upstream=${ALA1_UPSTREAM_SHA:-}
 [[ $base =~ ^[0-9a-f]{40}$ ]] || exit 2
 ubsha=82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f
@@ -149,6 +149,16 @@ cat > "$dts" <<'DTS'
     };
 };
 
+/* The ALA1 board supplies TCS4525 from the 3.3 V rail. Keep its existing OPP limits. */
+&vdd_cpu {
+    vin-supply = <&vcc3v3_sys>;
+};
+
+/* Do not program the EasePi-specific long-press setting during RK809 discovery. */
+&rk809 {
+    /delete-property/ long-press-off-time-sec;
+};
+
 &sdhci {
     bus-width = <8>;
     non-removable;
@@ -263,6 +273,76 @@ cat > "$dts" <<'DTS'
 &usb2phy0_otg { phy-supply = <&vcc5v0_sys>; };
 DTS
 cp "$dts" "$diag/"
+# In this single-board build, keep Linux's normal driver registration order.
+# The downstream early initcalls were followed by I2C NACK and a timed-out CPU regulator.
+mkdir -p "$diag/removed-early-init"
+early=target/linux/rockchip/patches-6.12
+for patch in 313-1-i2c-rk3x-early.patch 313-2-rk8xx-i2c-early.patch 313-3-rk808-regulator-early.patch; do
+    if [[ -f "$early/$patch" ]]; then
+        grep -q '^+subsys_initcall(' "$early/$patch"
+        mv "$early/$patch" "$diag/removed-early-init/"
+    fi
+done
+kc=target/linux/rockchip/armv8/config-6.12
+sed -i -e '/^CONFIG_CPU_FREQ_THERMAL=/d' -e '/^# CONFIG_CPU_FREQ_THERMAL is not set$/d' "$kc"
+printf '\nCONFIG_CPU_FREQ_THERMAL=y\n' >> "$kc"
+mkdir -p files/etc/init.d files/etc/rc.d
+cat > files/etc/init.d/ala1-power <<'POWER'
+#!/bin/sh /etc/rc.common
+# ALA1 only. Let the normal kernel drivers own all voltage and frequency choices.
+START=13
+
+ala1_probe() {
+    local node="$1" drv="$2" n
+    [ -d "$node" ] && [ -e "$drv/bind" ] || return 1
+    for n in 1 2; do
+        [ ! -L "$node/driver" ] || return 0
+        logger -t ala1-power "Retrying missing driver for ${node##*/} (attempt $n)"
+        if printf '%s' "${node##*/}" > "$drv/bind"; then
+            [ ! -L "$node/driver" ] || return 0
+        fi
+        sleep 1
+    done
+    [ -L "$node/driver" ]
+}
+
+boot() {
+    local i2c=/sys/bus/i2c/devices pmic child cpu policy n
+    [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = 'linkfog,ala1' ] || return 0
+    pmic=$i2c/0-0020
+    cpu=$i2c/0-001c
+    policy=/sys/devices/system/cpu/cpufreq/policy0
+    if [ "$(cat "$pmic/name" 2>/dev/null)" != rk809 ] ||
+       [ "$(cat "$cpu/name" 2>/dev/null)" != tcs4525 ]; then
+        logger -p daemon.err -t ala1-power 'Unexpected I2C devices. Skipping regulator retry.'
+        return 1
+    fi
+    # The MFD instance number depends on driver ordering. Only use the child of this RK809.
+    set -- "$pmic"/rk808-regulator.*.auto
+    child=$1
+    if [ "$#" -ne 1 ] || [ ! -L "$pmic/driver" ] ||
+       ! ala1_probe "$child" /sys/bus/platform/drivers/rk808-regulator; then
+        logger -p daemon.err -t ala1-power 'RK809 regulator unavailable. Check dmesg.'
+        return 1
+    fi
+    if ! ala1_probe "$cpu" /sys/bus/i2c/drivers/fan53555-regulator; then
+        logger -p daemon.err -t ala1-power 'TCS4525 unavailable. Check dmesg.'
+        return 1
+    fi
+    for n in 1 2 3; do
+        if [ -s "$policy/scaling_driver" ] && [ -r "$policy/scaling_governor" ]; then
+            logger -t ala1-power "RK809 and TCS4525 bound, CPU $(cat "$policy/scaling_driver") / $(cat "$policy/scaling_governor")"
+            return 0
+        fi
+        sleep 1
+    done
+    logger -p daemon.err -t ala1-power 'No CPU frequency policy after probe. Check devices_deferred.'
+    return 1
+}
+POWER
+chmod 0755 files/etc/init.d/ala1-power
+ln -s ../init.d/ala1-power files/etc/rc.d/S13ala1-power
+cp files/etc/init.d/ala1-power "$diag/"
 # ALA1 aliases follow the reference board. Choose the actual boot MMC for MACs.
 net=target/linux/rockchip/armv8/base-files/etc/board.d/02_network
 sed -i '/^[[:space:]]*linkfog,ala1|\\$/d' "$net"
@@ -329,7 +409,7 @@ kernels=("$k"/linux-6.12.*/)
 test "${#kernels[@]}" = 1
 linux=${kernels[0]}
 cp "$linux/.config" "$diag/kernel-config.txt"
-for opt in MMC_BLOCK MMC_SDHCI_OF_DWCMSHC MMC_DW_ROCKCHIP EFI_PARTITION SQUASHFS DWMAC_ROCKCHIP; do
+for opt in CPUFREQ_DT CPU_FREQ_THERMAL CPU_FREQ_GOV_SCHEDUTIL I2C_RK3X MFD_RK8XX_I2C REGULATOR_RK808 REGULATOR_FAN53555 MMC_BLOCK MMC_SDHCI_OF_DWCMSHC MMC_DW_ROCKCHIP EFI_PARTITION SQUASHFS DWMAC_ROCKCHIP; do
     grep -Fxq "CONFIG_$opt=y" "$linux/.config" || { echo "Not built into kernel: $opt"; exit 1; }
 done
 manifest=(bin/targets/rockchip/armv8/*linkfog_ala1*.manifest)
@@ -348,6 +428,8 @@ unsquashfs -l "$root" > "$diag/root-files.txt"
 for file in '/sbin/init$' '/usr/sbin/uhttpd$' '/r8169\.ko(\.[a-z0-9]+)?$' '/etc/board.d/02_network$'; do
     grep -Eq "$file" "$diag/root-files.txt" || { echo "Missing from SquashFS: $file"; exit 1; }
 done
+grep -Fxq 'squashfs-root/etc/rc.d/S13ala1-power' "$diag/root-files.txt"
+unsquashfs -cat "$root" etc/init.d/ala1-power | cmp - files/etc/init.d/ala1-power
 mkdir -p ala-boot/dtb/rockchip
 dtb=dtb/rockchip/rk3568-linkfog-ala1.dtb
 cp "$k/image-rk3568-linkfog-ala1.dtb" "ala-boot/$dtb"
@@ -367,6 +449,14 @@ done
 test "$(fdtget "$fdt" /aliases mmc1)" = /mmc@fe310000
 test "$(fdtget -t u "$fdt" /mmc@fe310000 bus-width)" = 8
 if fdtget "$fdt" /chosen bootargs 2>/dev/null | grep -q 'root='; then echo "Fixed root in DTB"; exit 1; fi
+# Check the actual binary DTB, including the CPU regulator input and RK809 supplies.
+pmic=/i2c@fdd40000/pmic@20
+vcpu=/i2c@fdd40000/regulator@1c
+test "$(fdtget -t s "$fdt" "$pmic" compatible)" = rockchip,rk809
+test "$(fdtget -t s "$fdt" "$vcpu" compatible)" = tcs,tcs4525
+test "$(fdtget -t x "$fdt" "$vcpu" vin-supply)" = "$(fdtget -t x "$fdt" "$pmic" vcc1-supply)"
+test "$(fdtget -t x "$fdt" /cpus/cpu@0 cpu-supply)" = "$(fdtget -t x "$fdt" "$vcpu" phandle)"
+if fdtget "$fdt" "$pmic" long-press-off-time-sec >/dev/null 2>&1; then exit 1; fi
 dtc -q -I dtb -O dts -o "$diag/compiled.dts" "$fdt"
 cat > ala-boot/boot.cmd <<'UBOOT'
 # Linkfog ALA1, RK3568. No saved environment or fixed mmc device number.
@@ -421,9 +511,11 @@ UBOOT = "82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
 BOOT = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
 LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 # iStoreOS export_bootdevice expects the GPT disk ID to end in 00 and root in 02.
+# Geometry read from the ALA1 DF4032 eMMC. The last MiB contains the backup GPT.
+sectors = 61071360
+total = sectors * S
 parts = [(32, 128, "BOOT", BOOT), (160, 512, "rootfs", LINUX),
-         (672, 2048, "rootfs_data", LINUX)]
-total = 2721 * M
+         (672, total // M - 672 - 1, "rootfs_data", LINUX)]
 last = total // S - 1
 
 def check(ok, msg):
@@ -493,6 +585,8 @@ def check_fit(loader):
     need(last==len(f) and len(loader)==LOADER_SIZE and hashlib.sha256(loader).hexdigest()==UBOOT,"full loader length or digest")
 
 def build(dst, loader, boot, root):
+    check(total == 29820 * M and last == 61071359 and parts[2][1] == 29147, "unexpected eMMC geometry")
+    print("ALA1 eMMC sectors", sectors, "bytes", total, "alternate GPT", last)
     u = loader.read_bytes()
     check_fit(u)
     check(u[:4] == b"RKNS" and u[8*M-32768:8*M-32764] == bytes.fromhex("d00dfeed"), "loader layout")
@@ -560,9 +654,10 @@ def build(dst, loader, boot, root):
 if __name__ == "__main__":
     build(*map(Path, sys.argv[1:]))
 PYTHON
-name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v4
+name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v5-61071360s
 img="$name.img"
 python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
+test "$(stat -c %s "$img")" -eq 31268536320
 sgdisk -p "$img" | tee -a "$diag/layout.txt"
 sgdisk -v "$img" | tee "$diag/gpt-check.txt"
 grep -q 'No problems found' "$diag/gpt-check.txt"
@@ -574,6 +669,9 @@ sha256sum "$img.gz" > SHA256SUMS
 sha256sum "$top/ala1-src/$img" | sed "s|  .*/|  |" > SHA256SUMS-raw.txt
 sha256sum -c SHA256SUMS
 cp "$diag/layout.txt" "$diag/packages.manifest" "$diag/source.txt" "$diag/feeds.conf" .
+printf '%s\n' 'Linkfog ALA1 only. Requires exactly 61071360 logical sectors of 512 bytes.' \
+    'Verify size on the target before writing. Write the decompressed .img only after backup.' \
+    'Whole-disk image. All previous eMMC data will be overwritten.' > READ-ME-FIRST.txt
 if [[ -n ${GITHUB_OUTPUT:-} ]]; then
     echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
 fi
