@@ -1071,6 +1071,31 @@ fi
 exit 0
 SERVICE_DEFAULTS
 chmod 0755 files/etc/uci-defaults/98-ala1-services
+cat > files/etc/uci-defaults/99-ala1-kmods <<'ALA1_KMODS'
+#!/bin/sh
+# This ALA1 build's ABI was never published by the 25.12.6 mirrors.
+# Keep the URL as a comment. Never substitute another kernel's ABI.
+(
+    [ "$(cat /tmp/sysinfo/board_name)" = linkfog,ala1 ] || exit 0
+    file=/etc/apk/repositories.d/distfeeds.list
+    [ -f "$file" ] && [ ! -L "$file" ] || exit 0
+    suffix='/releases/25.12.6/targets/rockchip/armv8/kmods/6.12.112-1-e98e8a1d74cd119504da9e7630a7ceb4/packages.adb'
+    upstream="https://downloads.openwrt.org$suffix"
+    mirror="https://mirrors.cloud.tencent.com/openwrt$suffix"
+    grep -Fxq -e "$upstream" -e "$mirror" "$file" || exit 0
+    tmp=$(mktemp "$file.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    awk -v a="$upstream" -v b="$mirror" '
+        $0==a || $0==b { print "# disabled-ala1-v8-404 " $0; next }
+        { print }
+    ' "$file" > "$tmp" && [ -s "$tmp" ] && chmod 0644 "$tmp" &&
+        mv "$tmp" "$file" || exit 1
+    trap - EXIT
+)
+exit $?
+ALA1_KMODS
+sh -n files/etc/uci-defaults/99-ala1-kmods
+chmod 0755 files/etc/uci-defaults/99-ala1-kmods
 ./scripts/feeds update -a
 while read -r _ name spec; do
     test "$(git -C "feeds/$name" rev-parse HEAD)" = "${spec##*^}"
@@ -1322,6 +1347,7 @@ done
 grep -Eq '^squashfs-root/etc/rc.d/S[0-9]+quickstart$' "$diag/root-files.txt"
 if grep -Eq '^luci-app-oled |^lcdsimple ' "$diag/packages.manifest"; then exit 1; fi
 unsquashfs -cat "$root" usr/share/ala1/build-id | cmp - "$diag/build-id"
+unsquashfs -cat "$root" etc/uci-defaults/99-ala1-kmods | cmp - files/etc/uci-defaults/99-ala1-kmods
 unsquashfs -cat "$root" lib/upgrade/platform.sh | cmp - "$diag/platform.sh"
 unsquashfs -cat "$root" lib/upgrade/ota.sh | cmp - "$diag/ota.sh"
 unsquashfs -cat "$root" bin/ota | cmp - "$diag/ota"

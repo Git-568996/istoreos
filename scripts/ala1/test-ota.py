@@ -3,6 +3,31 @@ from pathlib import Path
 import tempfile, subprocess, sys, os
 
 src = Path(__file__).with_name("build-ala1.sh").read_text()
+# The first-boot filter must leave private mirrors and other ABIs alone.
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    board = directory / "board_name"
+    feeds = directory / "distfeeds.list"
+    hook = src.split("<<'ALA1_KMODS'\n")[1].split("\nALA1_KMODS\n")[0] + "\n"
+    hook = hook.replace("/tmp/sysinfo/board_name", str(board)).replace("/etc/apk/repositories.d/distfeeds.list", str(feeds))
+    assert "/etc/apk/" not in hook
+    bad = "https://downloads.openwrt.org/releases/25.12.6/targets/rockchip/armv8/kmods/6.12.112-1-e98e8a1d74cd119504da9e7630a7ceb4/packages.adb"
+    mirror = bad.replace("downloads.openwrt.org", "mirrors.cloud.tencent.com/openwrt")
+    other = bad.replace("e98e8a1d74cd119504da9e7630a7ceb4", "5eacf764ba9415e5d7ff4aecb2e45c4d")
+    unchanged = [other, bad.replace("downloads.openwrt.org", "repo.example.org"), "# " + bad,
+                 "https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_generic/base/packages.adb"]
+    for name in ("linkfog,ala1", "linkfog,ala2"):
+        board.write_text(name + "\n")
+        for url in (bad, mirror, other):
+            initial = "\n".join([url] + unchanged) + "\n"
+            feeds.write_text(initial)
+            expected = ("# disabled-ala1-v8-404 " if name == "linkfog,ala1" and url != other else "") + initial
+            for _ in range(2):
+                subprocess.run(["sh", "-s"], input=hook, text=True, check=True, cwd=directory)
+                assert feeds.read_text() == expected
+    print("PASS: ALA1 kmod filter, upstream and Tencent URLs, other ABI, board, custom feed and idempotence.")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     for dest, label in [("ala1-check.sh","OTA_CHECK"), ("ala1-guard.sh","OTA_GUARD"), ("patch-ota.py","OTA_PATCH")]:
