@@ -9,11 +9,11 @@ import zipfile
 import zlib
 
 M = 1024 * 1024
-SIZE = 61071360 * 512
+SIZE = 1024 * M
 LAST = SIZE // 512 - 1
-IMAGE = "istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v5-61071360s.img.gz"
+IMAGE = "istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v6-autogrow.img.gz"
 UBOOT = "82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
-PARTS = [("BOOT", 32, 128), ("rootfs", 160, 512), ("rootfs_data", 672, 29147)]
+PARTS = [("BOOT", 32, 128), ("rootfs", 160, 512), ("rootfs_data", 672, 351)]
 
 
 def require(ok, message):
@@ -146,7 +146,7 @@ def verify(path):
         print("Image SHA-256", digest.hexdigest(), flush=True)
         with archive.open(IMAGE) as src, gzip.GzipFile(fileobj=src) as stream:
             print("GPT disk", inspect(stream))
-        print("ALA1 eMMC: 61071360 sectors, 29147 MiB rootfs_data. Only flash to the same capacity.")
+        print("ALA1 eMMC: 1 GiB seed, 351 MiB rootfs_data. First boot grows p3 on ALA1 eMMC.")
         print("PASS: gzip, GPT, U-Boot, partition offsets, filesystem signatures and reset marker.")
         print("This is not a hardware boot test. Check the ZIP digest against GitHub separately.")
 

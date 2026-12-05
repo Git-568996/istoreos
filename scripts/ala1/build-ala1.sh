@@ -349,157 +349,11 @@ sed -i '/^[[:space:]]*linkfog,ala1|\\$/d' "$net"
 grep -Fq 'linkfog,ala1)' "$net"
 test "$(grep -Fc 'linkfog,ala1' "$net")" = 1
 git diff -- "$dts" "$net" > "$diag/board.patch"
-./scripts/feeds update -a
-while read -r _ name spec; do
-    test "$(git -C "feeds/$name" rev-parse HEAD)" = "${spec##*^}"
-done < feeds.conf
-./scripts/feeds install -a
-# This optional LuCI frontend selects a virtual WeeChat provider recursively.
-# Unlink only the unused frontend in this disposable source checkout.
-wee=package/feeds/luci/luci-app-weechat
-if [[ -L $wee ]]; then unlink "$wee"; fi
-cat > .config <<'CONFIG'
-CONFIG_TARGET_rockchip=y
-CONFIG_TARGET_rockchip_armv8=y
-CONFIG_TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y
-# CONFIG_TARGET_MULTI_PROFILE is not set
-# CONFIG_TARGET_PER_DEVICE_ROOTFS is not set
-# CONFIG_TARGET_ROOTFS_EXT4FS is not set
-CONFIG_TARGET_ROOTFS_SQUASHFS=y
-CONFIG_TARGET_KERNEL_PARTSIZE=128
-CONFIG_TARGET_ROOTFS_PARTSIZE=512
-CONFIG_PACKAGE_kmod-r8169=y
-CONFIG_PACKAGE_r8169-firmware=y
-CONFIG_PACKAGE_kmod-nvme=y
-CONFIG_PACKAGE_block-mount=y
-CONFIG_PACKAGE_luci=y
-CONFIG_PACKAGE_luci-mod-admin-full=y
-CONFIG_PACKAGE_xz-utils=y
-CONFIG_PACKAGE_xz=y
-CONFIG_PACKAGE_tar=y
-CONFIG_PACKAGE_luci-lib-taskd=y
-CONFIG_PACKAGE_luci-app-store=y
-CONFIG_PACKAGE_luci-theme-argon=y
-CONFIG_PACKAGE_uhttpd=y
-CONFIG_PACKAGE_uhttpd-mod-ubus=y
-CONFIG_LUCI_LANG_zh_Hans=y
-CONFIG
-make defconfig
-grep -A24 -E '^[[:space:]]*(menu)?config PACKAGE_(luci-app-store|tar|xz|luci-lib-taskd)$' tmp/.config-package.in > "$diag/store-depends.txt" || true
-cp .config "$diag/dot-config.txt"
-./scripts/diffconfig.sh > "$diag/diffconfig.txt"
-for item in TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y TARGET_KERNEL_PARTSIZE=128 \
-            TARGET_ROOTFS_PARTSIZE=512 TARGET_ROOTFS_SQUASHFS=y PACKAGE_kmod-r8169=y \
-            PACKAGE_xz-utils=y PACKAGE_xz=y PACKAGE_tar=y \
-            PACKAGE_kmod-nvme=y PACKAGE_uhttpd=y PACKAGE_luci-app-store=y PACKAGE_luci-mod-admin-full=y; do
-    grep -Fxq "CONFIG_$item" .config || { echo "defconfig lost $item"; exit 1; }
-done
-test "$(grep -Ec '^CONFIG_TARGET_rockchip_armv8_DEVICE_.*=y$' .config)" = 1
-df -h .
-make -j"$jobs" download || make -j1 download V=s
-if ! make -j"$jobs" 2>&1 | tee "$diag/parallel.log"; then
-    echo "Retrying the failed build serially with full commands"
-    make -j1 V=s 2>&1 | tee "$diag/serial.log"
-fi
-shopt -s nullglob
-kdirs=(build_dir/target-*/linux-rockchip_armv8)
-test "${#kdirs[@]}" = 1
-k=${kdirs[0]}
-kernels=("$k"/linux-6.12.*/)
-test "${#kernels[@]}" = 1
-linux=${kernels[0]}
-cp "$linux/.config" "$diag/kernel-config.txt"
-for opt in CPUFREQ_DT CPU_FREQ_THERMAL CPU_FREQ_GOV_SCHEDUTIL I2C_RK3X MFD_RK8XX_I2C REGULATOR_RK808 REGULATOR_FAN53555 MMC_BLOCK MMC_SDHCI_OF_DWCMSHC MMC_DW_ROCKCHIP EFI_PARTITION SQUASHFS DWMAC_ROCKCHIP; do
-    grep -Fxq "CONFIG_$opt=y" "$linux/.config" || { echo "Not built into kernel: $opt"; exit 1; }
-done
-manifest=(bin/targets/rockchip/armv8/*linkfog_ala1*.manifest)
-test "${#manifest[@]}" = 1
-cp "${manifest[0]}" "$diag/packages.manifest"
-for pkg in istoreos-files kmod-r8169 kmod-nvme uhttpd uhttpd-mod-ubus luci-app-store luci-mod-network luci-mod-system; do
-    grep -q "^$pkg " "$diag/packages.manifest" || { echo "Missing from manifest: $pkg"; exit 1; }
-done
-# Only the new raw disk below is published. The native FIT is an intermediate.
-roots=("$k"/root.squashfs "$k"/root.squashfs+*)
-root=${roots[0]}
-if [[ ! -s $root && ${#roots[@]} == 2 ]]; then root=${roots[1]}; fi
-test -s "$root"
-unsquashfs -s "$root"
-unsquashfs -l "$root" > "$diag/root-files.txt"
-for file in '/sbin/init$' '/usr/sbin/uhttpd$' '/r8169\.ko(\.[a-z0-9]+)?$' '/etc/board.d/02_network$'; do
-    grep -Eq "$file" "$diag/root-files.txt" || { echo "Missing from SquashFS: $file"; exit 1; }
-done
-grep -Fxq 'squashfs-root/etc/rc.d/S13ala1-power' "$diag/root-files.txt"
-unsquashfs -cat "$root" etc/init.d/ala1-power | cmp - files/etc/init.d/ala1-power
-mkdir -p ala-boot/dtb/rockchip
-dtb=dtb/rockchip/rk3568-linkfog-ala1.dtb
-cp "$k/image-rk3568-linkfog-ala1.dtb" "ala-boot/$dtb"
-cp "$linux/arch/arm64/boot/Image" ala-boot/Image
-python3 - <<'KERNEL'
-from pathlib import Path
-b = Path("ala-boot/Image").read_bytes()
-if b[56:60] != b"ARM\x64" or not 1024*1024 < len(b) < 120*1024*1024:
-    raise SystemExit("Expected an uncompressed arm64 Image")
-print("ARM64 Image:", len(b))
-KERNEL
-fdt="ala-boot/$dtb"
-test "$(fdtget -t s "$fdt" / compatible)" = 'linkfog,ala1 rockchip,rk3568'
-for node in mmc@fe310000 mmc@fe2b0000 serial@fe660000 ethernet@fe010000 ethernet@fe2a0000 pcie@fe270000 pcie@fe280000; do
-    test "$(fdtget "$fdt" "/$node" status)" = okay
-done
-test "$(fdtget "$fdt" /aliases mmc1)" = /mmc@fe310000
-test "$(fdtget -t u "$fdt" /mmc@fe310000 bus-width)" = 8
-if fdtget "$fdt" /chosen bootargs 2>/dev/null | grep -q 'root='; then echo "Fixed root in DTB"; exit 1; fi
-# Check the actual binary DTB, including the CPU regulator input and RK809 supplies.
-pmic=/i2c@fdd40000/pmic@20
-vcpu=/i2c@fdd40000/regulator@1c
-test "$(fdtget -t s "$fdt" "$pmic" compatible)" = rockchip,rk809
-test "$(fdtget -t s "$fdt" "$vcpu" compatible)" = tcs,tcs4525
-test "$(fdtget -t x "$fdt" "$vcpu" vin-supply)" = "$(fdtget -t x "$fdt" "$pmic" vcc1-supply)"
-test "$(fdtget -t x "$fdt" /cpus/cpu@0 cpu-supply)" = "$(fdtget -t x "$fdt" "$vcpu" phandle)"
-if fdtget "$fdt" "$pmic" long-press-off-time-sec >/dev/null 2>&1; then exit 1; fi
-dtc -q -I dtb -O dts -o "$diag/compiled.dts" "$fdt"
-cat > ala-boot/boot.cmd <<'UBOOT'
-# Linkfog ALA1, RK3568. No saved environment or fixed mmc device number.
-test -n "${distro_bootpart}" || setenv distro_bootpart 1
-echo "ALA1: boot from ${devtype} ${devnum}:${distro_bootpart}"
-setenv kernel_addr_r 0x02000000
-setenv fdt_addr_r 0x12000000
-setenv rootuuid
-if part uuid ${devtype} ${devnum}:2 rootuuid; then
-    setenv bootargs "root=PARTUUID=${rootuuid} rootwait ro rootfstype=squashfs console=tty1 console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfe660000 loglevel=7"
-    echo "ALA1: ${bootargs}"
-    if load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} /Image; then
-        if load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} /dtb/rockchip/rk3568-linkfog-ala1.dtb; then
-            echo "ALA1: starting Linux"
-            booti ${kernel_addr_r} - ${fdt_addr_r}
-            echo "ALA1: booti returned"
-        else
-            echo "ALA1: DTB load failed"
-        fi
-    else
-        echo "ALA1: Image load failed"
-    fi
-else
-    echo "ALA1: no PARTUUID for partition 2"
-fi
-false
-UBOOT
-cp ala-boot/boot.cmd "$diag/"
-mkimage -A arm -O linux -T script -C none -a 0 -e 0 -n 'Linkfog ALA1' -d ala-boot/boot.cmd ala-boot/boot.scr
-dumpimage -l ala-boot/boot.scr
-# Build a fresh 128 MiB, non-journaled ext4 with e2fsprogs. The previous
-# make_ext4fs left inode-bitmap padding unset on a single block group.
-test ! -e ala-boot-v3.ext4 && test ! -L ala-boot-v3.ext4 || exit 1
-mke2fs -q -t ext4 -b 4096 -m 0 -L BOOT -O ^has_journal,^64bit,^metadata_csum,^metadata_csum_seed,^orphan_file -d ala-boot ala-boot-v3.ext4 32768
-test "$(stat -c %s ala-boot-v3.ext4)" = 134217728
-e2fsck -fn ala-boot-v3.ext4 2>&1 | tee "$diag/boot-fsck.txt"
-mkdir -p check
-for file in Image boot.scr boot.cmd "$dtb"; do
-    copy="check/${file##*/}"
-    debugfs -R "dump /$file $copy" ala-boot-v3.ext4
-    cmp "ala-boot/$file" "$copy"
-done
-cat > build-gpt.py <<'PYTHON'
+# Bind the factory GPT identity to the executable in this particular image.
+# All host tests below operate on disposable regular files, without root.
+grow=package/ala1-grow
+mkdir -p "$grow/src" files/lib/preinit
+cat > build-gpt.py <<'GPT_PY'
 #!/usr/bin/env python3
 """Write a raw disk file. No block devices, mount, loopback or sudo required."""
 import binascii, hashlib, os, struct, sys, uuid
@@ -511,8 +365,8 @@ UBOOT = "82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
 BOOT = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
 LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
 # iStoreOS export_bootdevice expects the GPT disk ID to end in 00 and root in 02.
-# Geometry read from the ALA1 DF4032 eMMC. The last MiB contains the backup GPT.
-sectors = 61071360
+# Compact factory disk, with a full backup GPT in its last MiB.
+sectors = 1024*2048
 total = sectors * S
 parts = [(32, 128, "BOOT", BOOT), (160, 512, "rootfs", LINUX),
          (672, total // M - 672 - 1, "rootfs_data", LINUX)]
@@ -584,20 +438,7 @@ def check_fit(loader):
         last=off+n
     need(last==len(f) and len(loader)==LOADER_SIZE and hashlib.sha256(loader).hexdigest()==UBOOT,"full loader length or digest")
 
-def build(dst, loader, boot, root):
-    check(total == 29820 * M and last == 61071359 and parts[2][1] == 29147, "unexpected eMMC geometry")
-    print("ALA1 eMMC sectors", sectors, "bytes", total, "alternate GPT", last)
-    u = loader.read_bytes()
-    check_fit(u)
-    check(u[:4] == b"RKNS" and u[8*M-32768:8*M-32764] == bytes.fromhex("d00dfeed"), "loader layout")
-    check(boot.stat().st_size == 128*M, "boot size")
-    with boot.open("rb") as f:
-        f.seek(1080)
-        check(f.read(2) == b"\x53\xef", "boot ext4 magic")
-    with root.open("rb") as f:
-        h = f.read(96)
-    check(h[:4] == b"hsqs" and 96 < struct.unpack_from("<Q", h, 40)[0] <= root.stat().st_size <= 512*M, "bad SquashFS")
-    disk = uuid.UUID(int=uuid.uuid4().int & ~255)
+def templates(disk):
     table = bytearray(128*128)
     for i, (start, size, name, typ) in enumerate(parts, 1):
         ident = uuid.UUID(int=disk.int + i)
@@ -613,6 +454,34 @@ def build(dst, loader, boot, root):
     mbr = bytearray(S)
     struct.pack_into("<B3sB3sII", mbr, 446, 0, b"\0\x02\0", 238, b"\xff"*3, 1, last)
     mbr[510:] = b"\x55\xaa"
+    return mbr, table, header
+
+def seed(dst):
+    disk=uuid.UUID(int=uuid.uuid4().int & ~255)
+    Path("factory.uuid").write_text(str(disk))
+    mbr, table, header=templates(disk)
+    with dst.open("w") as f:
+        for name, data in [("mbr",mbr),("hdr",header(1,last,2)),("entries",table[:384])]:
+            print("static const unsigned char seed_"+name+"[] = {",file=f)
+            for i in range(0,len(data),16):
+                print("    "+",".join(map(str,data[i:i+16]))+",",file=f)
+            print("};",file=f)
+
+def build(dst, loader, boot, root):
+    check(total == 1024 * M and last == 2097151 and parts[2][1] == 351, "unexpected eMMC geometry")
+    print("ALA1 factory image sectors", sectors, "bytes", total, "alternate GPT", last)
+    u = loader.read_bytes()
+    check_fit(u)
+    check(u[:4] == b"RKNS" and u[8*M-32768:8*M-32764] == bytes.fromhex("d00dfeed"), "loader layout")
+    check(boot.stat().st_size == 128*M, "boot size")
+    with boot.open("rb") as f:
+        f.seek(1080)
+        check(f.read(2) == b"\x53\xef", "boot ext4 magic")
+    with root.open("rb") as f:
+        h = f.read(96)
+    check(h[:4] == b"hsqs" and 96 < struct.unpack_from("<Q", h, 40)[0] <= root.stat().st_size <= 512*M, "bad SquashFS")
+    disk = uuid.UUID(Path("factory.uuid").read_text().strip())
+    mbr, table, header = templates(disk)
     # Exclusive creation is intentional. Never write to an existing path.
     with dst.open("x+b") as img:
         img.truncate(total)
@@ -652,12 +521,500 @@ def build(dst, loader, boot, root):
     print("GPT, loader and partition payloads verified", disk)
 
 if __name__ == "__main__":
-    build(*map(Path, sys.argv[1:]))
-PYTHON
-name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v5-61071360s
+    if sys.argv[1]=="--seed": seed(Path(sys.argv[2]))
+    else: build(*map(Path, sys.argv[1:]))
+GPT_PY
+cat > "$grow/Makefile" <<'GROW_MK'
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=ala1-grow
+PKG_VERSION:=1
+PKG_RELEASE:=1
+PKG_LICENSE:=GPL-2.0-only
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/ala1-grow
+  SECTION:=utils
+  CATEGORY:=Utilities
+  TITLE:=Linkfog ALA1 factory eMMC first boot expansion
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/*.c ./src/*.h $(PKG_BUILD_DIR)/
+endef
+
+define Build/Compile
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -std=gnu11 -Wall -Wextra -o $(PKG_BUILD_DIR)/ala1-grow $(PKG_BUILD_DIR)/ala1-grow.c $(TARGET_LDFLAGS)
+endef
+
+define Package/ala1-grow/install
+	$(INSTALL_DIR) $(1)/sbin
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ala1-grow $(1)/sbin/
+endef
+
+$(eval $(call BuildPackage,ala1-grow))
+GROW_MK
+cat > "$grow/src/ala1-grow.c" <<'GROW_C'
+// SPDX-License-Identifier: GPL-2.0-only
+// This executable knows the exact GPT of the image containing it.
+// Run once from SquashFS before fstools opens the dedicated data partition.
+#define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include "seed.h"
+#ifndef FILE_TEST
+#include <linux/blkpg.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/vfs.h>
+#endif
+
+enum { S = 512, M = 2048, FIRST = 672*M, SEED = 1024*M, TABLE = 32*S };
+typedef unsigned char byte;
+struct gpt { byte mbr[S], hdr[S], entries[TABLE], alt[S]; };
+static struct gpt old, next;
+static byte buf[TABLE];
+static const byte reset[S] = "RESET000\n";
+static FILE *disk;
+static int fd;
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "ala1-grow: check failed at %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static void le(byte *p, uint64_t x, int len)
+{
+    while (len--) { *p++ = x & 255; x >>= 8; }
+}
+static uint32_t crc(const byte *p, size_t n)
+{
+    uint32_t r = ~0U;
+    while (n--) {
+        r ^= *p++;
+        for (int i=0; i<8; i++) r = (r>>1) ^ ((0U-(r&1)) & 0xedb88320U);
+    }
+    return ~r;
+}
+static uint64_t data_end(uint64_t n) { return (n/M-1)*M; } // exclusive
+static void geometry(struct gpt *g, uint64_t n)
+{
+    memcpy(g->mbr, seed_mbr, S);
+    memcpy(g->hdr, seed_hdr, S);
+    memcpy(g->entries, seed_entries, sizeof(seed_entries));
+    le(g->mbr+458, n-1, 4);
+    le(g->entries+2*128+40, data_end(n)-1, 8);
+    le(g->hdr+32, n-1, 8);
+    le(g->hdr+48, n-34, 8);
+    le(g->hdr+88, crc(g->entries,TABLE), 4);
+    le(g->hdr+16, 0, 4);
+    memcpy(g->alt,g->hdr,S);
+    le(g->alt+24,n-1,8);
+    le(g->alt+32,1,8);
+    le(g->alt+72,n-33,8);
+    le(g->hdr+16,crc(g->hdr,92),4);
+    le(g->alt+16,crc(g->alt,92),4);
+}
+#ifdef _WIN32
+#define seek64 _fseeki64
+#define tell64 _ftelli64
+#else
+#define seek64 fseeko
+#define tell64 ftello
+#endif
+static int same(uint64_t lba, const byte *data, size_t len)
+{
+    return len<=sizeof(buf) && !seek64(disk,lba*S,SEEK_SET) &&
+           fread(buf,1,len,disk)==len && !memcmp(buf,data,len);
+}
+static int put(uint64_t lba, const byte *data, size_t len)
+{
+    return !seek64(disk,lba*S,SEEK_SET) && fwrite(data,1,len,disk)==len;
+}
+static int flush_disk(void)
+{
+#ifdef _WIN32
+    return !fflush(disk);
+#else
+    return !fflush(disk) && !fsync(fd);
+#endif
+}
+static int primary(const struct gpt *g)
+{
+    return same(0,g->mbr,S) && same(1,g->hdr,S) && same(2,g->entries,TABLE);
+}
+static int backup(const struct gpt *g, uint64_t n)
+{
+    return same(n-33,g->entries,TABLE) && same(n-1,g->alt,S);
+}
+
+#ifndef FILE_TEST
+#define DEV "/dev/mmcblk1"
+#define SYS "/sys/block/mmcblk1/"
+static int partfd;
+static int prefix(const char *path, const char *s, size_t n)
+{
+    int f = open(path,O_RDONLY);
+    if (f < 0) return 0;
+    int ok = read(f,buf,n)==(ssize_t)n && !memcmp(buf,s,n);
+    close(f);
+    return ok;
+}
+static int board_disk(uint64_t *n)
+{
+    struct stat root, p2, p3, st;
+    struct statfs fs;
+    uint64_t bytes;
+    int ss;
+    CHECK(prefix("/sys/firmware/devicetree/base/compatible","linkfog,ala1",sizeof("linkfog,ala1")));
+    CHECK(prefix(SYS "device/type","MMC\n",4));
+    CHECK(!stat("/",&root) && !statfs("/",&fs) && fs.f_type==0x73717368);
+    CHECK(!stat(DEV "p2",&p2) && S_ISBLK(p2.st_mode) && root.st_dev==p2.st_rdev);
+    CHECK(prefix(SYS "mmcblk1p2/start","327680\n",7));
+    CHECK(prefix(SYS "mmcblk1p3/start","1376256\n",8));
+    CHECK(!stat(DEV "p3",&p3) && S_ISBLK(p3.st_mode));
+    fd=open(DEV,O_RDONLY|O_CLOEXEC);
+    CHECK(fd>=0 && !fstat(fd,&st) && S_ISBLK(st.st_mode));
+    CHECK(!ioctl(fd,BLKSSZGET,&ss) && ss==S);
+    CHECK(!ioctl(fd,BLKGETSIZE64,&bytes) && bytes%S==0);
+    *n=bytes/S;
+    disk=fdopen(fd,"rb");
+    CHECK(disk);
+    return 0;
+}
+static int prepare(uint64_t n)
+{
+    uint64_t size;
+    // Keep an exclusive claim until all disk writes and readbacks finish.
+    partfd=open(DEV "p3",O_RDONLY|O_EXCL|O_CLOEXEC);
+    CHECK(partfd>=0 && !ioctl(partfd,BLKGETSIZE64,&size));
+    CHECK(size==(data_end(SEED)-FIRST)*S);
+    CHECK(!fclose(disk));
+    fd=open(DEV,O_RDWR|O_CLOEXEC);
+    CHECK(fd>=0);
+    disk=fdopen(fd,"r+b");
+    CHECK(disk && primary(&old) && backup(&old,SEED) && same(FIRST,reset,S));
+    // BLKRRPART would fail with root mounted. Resize just p3 in the kernel.
+    // If the kernel rejects this operation the factory GPT remains untouched.
+    struct blkpg_partition p={.pno=3,.start=(int64_t)FIRST*S,.length=(int64_t)(data_end(n)-FIRST)*S};
+    struct blkpg_ioctl_arg a={.op=BLKPG_RESIZE_PARTITION,.datalen=sizeof(p),.data=&p};
+    CHECK(!ioctl(fd,BLKPG,&a));
+    CHECK(!ioctl(partfd,BLKGETSIZE64,&size) && size==(uint64_t)p.length);
+    return 0;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+    uint64_t n;
+#ifdef FILE_TEST
+    struct stat st;
+    CHECK(argc==2 && !stat(argv[1],&st) && S_ISREG(st.st_mode));
+    disk=fopen(argv[1],"r+b");
+    CHECK(disk && !seek64(disk,0,SEEK_END));
+    fd=fileno(disk);
+    int64_t bytes=tell64(disk);
+    CHECK(bytes>0 && bytes%S==0);
+    n=(uint64_t)bytes/S;
+#else
+    (void)argv;
+    CHECK(argc==1 && !board_disk(&n));
+#endif
+    CHECK(n>=SEED && n<=UINT32_MAX);
+    geometry(&old,SEED);
+    geometry(&next,n);
+    if (primary(&next) && backup(&next,n)) {
+        puts("ala1-grow: GPT already matches device, no changes");
+        return 0;
+    }
+    CHECK(n>=SEED+M && primary(&old) && backup(&old,SEED));
+    CHECK(same(FIRST,reset,S));
+#ifndef FILE_TEST
+    CHECK(!prepare(n));
+#endif
+    // Persist and verify the new mirror before changing the primary.
+    CHECK(put(n-33,next.entries,TABLE) && put(n-1,next.alt,S) && flush_disk());
+    CHECK(backup(&next,n));
+    // All three live entries fit in sector 2. Never rewrite the loader or rootfs.
+    CHECK(put(2,next.entries,S) && put(1,next.hdr,S) && put(0,next.mbr,S) && flush_disk());
+    CHECK(primary(&next) && backup(&next,n) && same(FIRST,reset,S));
+    // The old mirror is now inside the empty data partition.
+    static const byte zeros[TABLE]={0};
+    CHECK(put(SEED-33,zeros,TABLE) && put(SEED-1,zeros,S) && flush_disk());
+    CHECK(!fclose(disk));
+    printf("ala1-grow: GPT verified, rootfs_data now %llu MiB, ready for fstools\n",
+           (unsigned long long)((data_end(n)-FIRST)/M));
+    return 0;
+}
+GROW_C
+cat > files/lib/preinit/78_ala1_grow <<'GROW_SH'
+# The driver checks board, root mount, MMC, factory GPT and reset marker.
+# Never run in initramfs or failsafe, or on a mounted data partition.
+ala1_grow() {
+    [ -z "$FAILSAFE" ] || return 0
+    /sbin/ala1-grow >/dev/kmsg 2>&1 || echo "ala1-grow: expansion failed, inspect GPT and overlay" >/dev/kmsg
+    return 0
+}
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main ala1_grow
+GROW_SH
+cat > test-grow.py <<'TEST_PY'
+"""Exercise the same GPT writer on regular sparse files, never on a device."""
+import runpy, uuid, struct, tempfile, subprocess, sys, hashlib, shutil, os, zlib
+from pathlib import Path
+g = runpy.run_path("build-gpt.py")
+exe = str(Path(sys.argv[1]).resolve())
+disk = uuid.UUID(Path("factory.uuid").read_text().strip())
+mbr, table, header = g["templates"](disk)
+S, seed, start = 512, 2097152, 1376256
+def put(f,lba,data):
+    f.seek(lba*S)
+    f.write(data)
+def at(f,lba,length=512):
+    f.seek(lba*S)
+    return f.read(length)
+def setup(file,n):
+    with file.open("x+b") as f:
+        if os.name=="nt":
+            import ctypes, msvcrt
+            result=ctypes.c_ulong()
+            h=ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+            assert ctypes.WinDLL("kernel32").DeviceIoControl(h,0x900c4,None,0,None,0,ctypes.byref(result),None)
+        f.truncate(n*S)
+        put(f,0,mbr)
+        put(f,1,header(1,seed-1,2))
+        put(f,2,table)
+        put(f,seed-33,table)
+        put(f,seed-1,header(seed-1,1,seed-33))
+        put(f,start,b"RESET000\n")
+        for lba in (64,16384,65536,327680,start-1):
+            put(f,lba,b"preserved payload")
+        if n>seed: put(f,n-1,b"unrelated stale GPT")
+def snapshot(file,n):
+    with file.open("rb") as f:
+        return hashlib.sha256(b"".join(at(f,lba,size*S) for lba,size in
+            [(0,34),(start,1),(seed-33,33),(n-33,33)])).digest()
+def run(file,ok):
+    r=subprocess.run([exe,str(file)],capture_output=True,text=True)
+    assert (r.returncode==0)==ok, (r.returncode,r.stdout,r.stderr)
+    return r.stdout
+def verify(file,n):
+    last=n-1
+    end=(n//2048-1)*2048-1
+    expected=bytearray(table)
+    struct.pack_into("<Q",expected,2*128+40,end)
+    pm=bytearray(mbr)
+    struct.pack_into("<I",pm,458,last)
+    with file.open("rb") as f:
+        assert at(f,0)==pm and at(f,2,len(table))==at(f,n-33,len(table))==expected
+        assert at(f,start)==b"RESET000\n".ljust(512,b"\0")
+        for lba in (64,16384,65536,327680,start-1):
+            assert at(f,lba,17)==b"preserved payload"
+        if n!=seed: assert not any(at(f,seed-33,33*S))
+        for addr,peer,offset in [(1,last,2),(last,1,n-33)]:
+            h=bytearray(at(f,addr))
+            assert h[:8]==b"EFI PART" and h[56:72]==disk.bytes_le
+            assert struct.unpack_from("<4Q",h,24)==(addr,peer,34,last-33)
+            assert struct.unpack_from("<QIII",h,72)==(offset,128,128,zlib.crc32(expected))
+            value=struct.unpack_from("<I",h,16)[0]
+            h[16:20]=bytes(4)
+            assert zlib.crc32(h[:92])==value
+    if os.name!="nt":
+        result=subprocess.run(["sgdisk","-v",str(file)],capture_output=True,text=True,check=True)
+        assert "No problems found" in result.stdout,result
+    print("Verified",n,"sectors, data",(end+1-start)//2048,"MiB")
+with tempfile.TemporaryDirectory(dir=".") as temp:
+    for n in (2097152,15269888,61071360,122142723):
+        file=Path(temp)/str(n)
+        setup(file,n)
+        print(run(file,True).strip())
+        verify(file,n)
+        saved=snapshot(file,n)
+        assert "no changes" in run(file,True) and saved==snapshot(file,n)
+    for label,lba in [("non-factory data",start),("damaged mirror",seed-1),("extra partition",3),
+                      ("wrong primary",1),("foreign MBR",0),("modified table",2)]:
+        n=61071360
+        file=Path(temp)/label
+        setup(file,n)
+        with file.open("r+b") as f: put(f,lba,b"EXISTING")
+        saved=snapshot(file,n)
+        run(file,False)
+        assert saved==snapshot(file,n)
+        print("Rejected without changes:",label)
+print("GROW TEST PASS")
+TEST_PY
+python3 build-gpt.py --seed "$grow/src/seed.h"
+cc -O2 -Wall -Wextra -Werror -DFILE_TEST "$grow/src/ala1-grow.c" -o test-grow
+python3 test-grow.py ./test-grow | tee "$diag/grow-tests.txt"
+grep -Fxq "GROW TEST PASS" "$diag/grow-tests.txt"
+cp files/lib/preinit/78_ala1_grow factory.uuid "$diag/"
+./scripts/feeds update -a
+while read -r _ name spec; do
+    test "$(git -C "feeds/$name" rev-parse HEAD)" = "${spec##*^}"
+done < feeds.conf
+./scripts/feeds install -a
+# This optional LuCI frontend selects a virtual WeeChat provider recursively.
+# Unlink only the unused frontend in this disposable source checkout.
+wee=package/feeds/luci/luci-app-weechat
+if [[ -L $wee ]]; then unlink "$wee"; fi
+cat > .config <<'CONFIG'
+CONFIG_TARGET_rockchip=y
+CONFIG_TARGET_rockchip_armv8=y
+CONFIG_TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y
+# CONFIG_TARGET_MULTI_PROFILE is not set
+# CONFIG_TARGET_PER_DEVICE_ROOTFS is not set
+# CONFIG_TARGET_ROOTFS_EXT4FS is not set
+CONFIG_TARGET_ROOTFS_SQUASHFS=y
+CONFIG_TARGET_KERNEL_PARTSIZE=128
+CONFIG_TARGET_ROOTFS_PARTSIZE=512
+CONFIG_PACKAGE_kmod-r8169=y
+CONFIG_PACKAGE_r8169-firmware=y
+CONFIG_PACKAGE_kmod-nvme=y
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_ala1-grow=y
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-mod-admin-full=y
+CONFIG_PACKAGE_xz-utils=y
+CONFIG_PACKAGE_xz=y
+CONFIG_PACKAGE_tar=y
+CONFIG_PACKAGE_luci-lib-taskd=y
+CONFIG_PACKAGE_luci-app-store=y
+CONFIG_PACKAGE_luci-theme-argon=y
+CONFIG_PACKAGE_uhttpd=y
+CONFIG_PACKAGE_uhttpd-mod-ubus=y
+CONFIG_LUCI_LANG_zh_Hans=y
+CONFIG
+make defconfig
+grep -A24 -E '^[[:space:]]*(menu)?config PACKAGE_(luci-app-store|tar|xz|luci-lib-taskd)$' tmp/.config-package.in > "$diag/store-depends.txt" || true
+cp .config "$diag/dot-config.txt"
+./scripts/diffconfig.sh > "$diag/diffconfig.txt"
+for item in TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y TARGET_KERNEL_PARTSIZE=128 \
+            TARGET_ROOTFS_PARTSIZE=512 TARGET_ROOTFS_SQUASHFS=y PACKAGE_kmod-r8169=y \
+            PACKAGE_xz-utils=y PACKAGE_xz=y PACKAGE_tar=y PACKAGE_ala1-grow=y \
+            PACKAGE_kmod-nvme=y PACKAGE_uhttpd=y PACKAGE_luci-app-store=y PACKAGE_luci-mod-admin-full=y; do
+    grep -Fxq "CONFIG_$item" .config || { echo "defconfig lost $item"; exit 1; }
+done
+test "$(grep -Ec '^CONFIG_TARGET_rockchip_armv8_DEVICE_.*=y$' .config)" = 1
+df -h .
+make -j"$jobs" download || make -j1 download V=s
+if ! make -j"$jobs" 2>&1 | tee "$diag/parallel.log"; then
+    echo "Retrying the failed build serially with full commands"
+    make -j1 V=s 2>&1 | tee "$diag/serial.log"
+fi
+shopt -s nullglob
+kdirs=(build_dir/target-*/linux-rockchip_armv8)
+test "${#kdirs[@]}" = 1
+k=${kdirs[0]}
+kernels=("$k"/linux-6.12.*/)
+test "${#kernels[@]}" = 1
+linux=${kernels[0]}
+cp "$linux/.config" "$diag/kernel-config.txt"
+for opt in CPUFREQ_DT CPU_FREQ_THERMAL CPU_FREQ_GOV_SCHEDUTIL I2C_RK3X MFD_RK8XX_I2C REGULATOR_RK808 REGULATOR_FAN53555 MMC_BLOCK MMC_SDHCI_OF_DWCMSHC MMC_DW_ROCKCHIP EFI_PARTITION SQUASHFS DWMAC_ROCKCHIP; do
+    grep -Fxq "CONFIG_$opt=y" "$linux/.config" || { echo "Not built into kernel: $opt"; exit 1; }
+done
+manifest=(bin/targets/rockchip/armv8/*linkfog_ala1*.manifest)
+test "${#manifest[@]}" = 1
+cp "${manifest[0]}" "$diag/packages.manifest"
+for pkg in ala1-grow istoreos-files kmod-r8169 kmod-nvme uhttpd uhttpd-mod-ubus luci-app-store luci-mod-network luci-mod-system; do
+    grep -q "^$pkg " "$diag/packages.manifest" || { echo "Missing from manifest: $pkg"; exit 1; }
+done
+# Only the new raw disk below is published. The native FIT is an intermediate.
+roots=("$k"/root.squashfs "$k"/root.squashfs+*)
+root=${roots[0]}
+if [[ ! -s $root && ${#roots[@]} == 2 ]]; then root=${roots[1]}; fi
+test -s "$root"
+unsquashfs -s "$root"
+unsquashfs -l "$root" > "$diag/root-files.txt"
+for file in '/sbin/init$' '/usr/sbin/uhttpd$' '/r8169\.ko(\.[a-z0-9]+)?$' '/etc/board.d/02_network$'; do
+    grep -Eq "$file" "$diag/root-files.txt" || { echo "Missing from SquashFS: $file"; exit 1; }
+done
+grep -Fxq 'squashfs-root/etc/rc.d/S13ala1-power' "$diag/root-files.txt"
+unsquashfs -cat "$root" etc/init.d/ala1-power | cmp - files/etc/init.d/ala1-power
+unsquashfs -cat "$root" lib/preinit/78_ala1_grow | cmp - files/lib/preinit/78_ala1_grow
+unsquashfs -cat "$root" lib/preinit/80_mount_root | grep 'boot_hook_add preinit_main do_mount_root' >/dev/null
+unsquashfs -cat "$root" sbin/ala1-grow > "$diag/ala1-grow.elf"
+python3 - "$diag/ala1-grow.elf" <<'CHECK_GROW'
+import sys,uuid,pathlib
+elf=pathlib.Path(sys.argv[1]).read_bytes()
+assert elf[:6]==b"\x7fELF\x02\x01" and elf[18:20]==b"\xb7\x00"
+assert uuid.UUID(pathlib.Path("factory.uuid").read_text().strip()).bytes_le in elf
+assert b"/dev/mmcblk1p3" in elf and b"linkfog,ala1" in elf
+CHECK_GROW
+mkdir -p ala-boot/dtb/rockchip
+dtb=dtb/rockchip/rk3568-linkfog-ala1.dtb
+cp "$k/image-rk3568-linkfog-ala1.dtb" "ala-boot/$dtb"
+cp "$linux/arch/arm64/boot/Image" ala-boot/Image
+python3 - <<'KERNEL'
+from pathlib import Path
+b = Path("ala-boot/Image").read_bytes()
+if b[56:60] != b"ARM\x64" or not 1024*1024 < len(b) < 120*1024*1024:
+    raise SystemExit("Expected an uncompressed arm64 Image")
+print("ARM64 Image:", len(b))
+KERNEL
+fdt="ala-boot/$dtb"
+test "$(fdtget -t s "$fdt" / compatible)" = 'linkfog,ala1 rockchip,rk3568'
+for node in mmc@fe310000 mmc@fe2b0000 serial@fe660000 ethernet@fe010000 ethernet@fe2a0000 pcie@fe270000 pcie@fe280000; do
+    test "$(fdtget "$fdt" "/$node" status)" = okay
+done
+test "$(fdtget "$fdt" /aliases mmc1)" = /mmc@fe310000
+test "$(fdtget -t u "$fdt" /mmc@fe310000 bus-width)" = 8
+if fdtget "$fdt" /chosen bootargs 2>/dev/null | grep -q 'root='; then echo "Fixed root in DTB"; exit 1; fi
+# Check the actual binary DTB, including the CPU regulator input and RK809 supplies.
+pmic=/i2c@fdd40000/pmic@20
+vcpu=/i2c@fdd40000/regulator@1c
+test "$(fdtget -t s "$fdt" "$pmic" compatible)" = rockchip,rk809
+test "$(fdtget -t s "$fdt" "$vcpu" compatible)" = tcs,tcs4525
+test "$(fdtget -t x "$fdt" "$vcpu" vin-supply)" = "$(fdtget -t x "$fdt" "$pmic" vcc1-supply)"
+test "$(fdtget -t x "$fdt" /cpus/cpu@0 cpu-supply)" = "$(fdtget -t x "$fdt" "$vcpu" phandle)"
+if fdtget "$fdt" "$pmic" long-press-off-time-sec >/dev/null 2>&1; then exit 1; fi
+dtc -q -I dtb -O dts -o "$diag/compiled.dts" "$fdt"
+cat > ala-boot/boot.cmd <<'UBOOT'
+# Linkfog ALA1, RK3568. No saved environment or fixed mmc device number.
+test -n "${distro_bootpart}" || setenv distro_bootpart 1
+echo "ALA1: boot from ${devtype} ${devnum}:${distro_bootpart}"
+setenv kernel_addr_r 0x02000000
+setenv fdt_addr_r 0x12000000
+setenv rootuuid
+if part uuid ${devtype} ${devnum}:2 rootuuid; then
+    setenv bootargs "root=PARTUUID=${rootuuid} rootwait ro rootfstype=squashfs console=tty1 console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xfe660000 loglevel=7"
+    echo "ALA1: ${bootargs}"
+    if load ${devtype} ${devnum}:${distro_bootpart} ${kernel_addr_r} /Image; then
+        if load ${devtype} ${devnum}:${distro_bootpart} ${fdt_addr_r} /dtb/rockchip/rk3568-linkfog-ala1.dtb; then
+            echo "ALA1: starting Linux"
+            booti ${kernel_addr_r} - ${fdt_addr_r}
+            echo "ALA1: booti returned"
+        else
+            echo "ALA1: DTB load failed"
+        fi
+    else
+        echo "ALA1: Image load failed"
+    fi
+else
+    echo "ALA1: no PARTUUID for partition 2"
+fi
+false
+UBOOT
+cp ala-boot/boot.cmd "$diag/"
+mkimage -A arm -O linux -T script -C none -a 0 -e 0 -n 'Linkfog ALA1' -d ala-boot/boot.cmd ala-boot/boot.scr
+dumpimage -l ala-boot/boot.scr
+# Build a fresh 128 MiB, non-journaled ext4 with e2fsprogs. The previous
+# make_ext4fs left inode-bitmap padding unset on a single block group.
+test ! -e ala-boot-v3.ext4 && test ! -L ala-boot-v3.ext4 || exit 1
+mke2fs -q -t ext4 -b 4096 -m 0 -L BOOT -O ^has_journal,^64bit,^metadata_csum,^metadata_csum_seed,^orphan_file -d ala-boot ala-boot-v3.ext4 32768
+test "$(stat -c %s ala-boot-v3.ext4)" = 134217728
+e2fsck -fn ala-boot-v3.ext4 2>&1 | tee "$diag/boot-fsck.txt"
+mkdir -p check
+for file in Image boot.scr boot.cmd "$dtb"; do
+    copy="check/${file##*/}"
+    debugfs -R "dump /$file $copy" ala-boot-v3.ext4
+    cmp "ala-boot/$file" "$copy"
+done
+name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v6-autogrow
 img="$name.img"
 python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
-test "$(stat -c %s "$img")" -eq 31268536320
+test "$(stat -c %s "$img")" -eq 1073741824
 sgdisk -p "$img" | tee -a "$diag/layout.txt"
 sgdisk -v "$img" | tee "$diag/gpt-check.txt"
 grep -q 'No problems found' "$diag/gpt-check.txt"
@@ -669,9 +1026,9 @@ sha256sum "$img.gz" > SHA256SUMS
 sha256sum "$top/ala1-src/$img" | sed "s|  .*/|  |" > SHA256SUMS-raw.txt
 sha256sum -c SHA256SUMS
 cp "$diag/layout.txt" "$diag/packages.manifest" "$diag/source.txt" "$diag/feeds.conf" .
-printf '%s\n' 'Linkfog ALA1 only. Requires exactly 61071360 logical sectors of 512 bytes.' \
-    'Verify size on the target before writing. Write the decompressed .img only after backup.' \
-    'Whole-disk image. All previous eMMC data will be overwritten.' > READ-ME-FIRST.txt
+printf '%s\n' 'Linkfog ALA1 eMMC only. 1 GiB factory image. Back up before whole-disk flashing.' \
+    'Write the decompressed .img at offset zero. Do not interrupt first boot.' \
+    'Before mounting overlay, ala1-grow relocates GPT and grows the empty data partition. Check dmesg and df -h /overlay.' > READ-ME-FIRST.txt
 if [[ -n ${GITHUB_OUTPUT:-} ]]; then
     echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
 fi
