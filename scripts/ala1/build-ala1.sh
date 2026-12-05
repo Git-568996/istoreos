@@ -289,57 +289,116 @@ printf '\nCONFIG_CPU_FREQ_THERMAL=y\n' >> "$kc"
 mkdir -p files/etc/init.d files/etc/rc.d
 cat > files/etc/init.d/ala1-power <<'POWER'
 #!/bin/sh /etc/rc.common
-# ALA1 only. Let the normal kernel drivers own all voltage and frequency choices.
+# Only retry missing drivers, in dependency order. Leave DVFS to the kernel.
 START=13
+
+# Registering the RK809 RTC late can reset CLOCK_REALTIME to its factory date
+# after sysfixtime has already run. Preserve the pre-probe lower bound.
+ala1_keep_time() {
+    local floor="$1" now
+    case "$floor" in ''|*[!0-9]*) return 1;; esac
+    now=$(date +%s) || return 1
+    [ "$now" -lt "$floor" ] || return 0
+    date -u -s "@$floor" >/dev/null || return 1
+    logger -t ala1-power 'Restored system time after RK809 RTC moved it backwards'
+}
+
+# Both supplies share I2C0. ALA1 cold probes and early DVFS transfers
+# failed during the first 15 s on this board. Wait only for missing drivers.
+ala1_wait_bus() {
+    local up rest
+    read -r up rest < /proc/uptime || return 1
+    up=${up%%.*}
+    case "$up" in ''|*[!0-9]*) return 1;; esac
+    if [ "$up" -lt 22 ]; then
+        logger -t ala1-power "Missing power driver at ${up}s, waiting for I2C0 until 22s uptime"
+        sleep "$((22 - up))"
+    fi
+}
+
+ala1_bound() {
+    [ -L "$1/driver" ] && [ "$(readlink -f "$1/driver")" = "$(readlink -f "$2")" ]
+}
 
 ala1_probe() {
     local node="$1" drv="$2" n
-    [ -d "$node" ] && [ -e "$drv/bind" ] || return 1
-    for n in 1 2; do
-        [ ! -L "$node/driver" ] || return 0
-        logger -t ala1-power "Retrying missing driver for ${node##*/} (attempt $n)"
-        if printf '%s' "${node##*/}" > "$drv/bind"; then
-            [ ! -L "$node/driver" ] || return 0
+    [ -d "$node" ] && [ -d "$drv" ] || return 1
+    for n in 1 2 3; do
+        if [ -L "$node/driver" ]; then
+            ala1_bound "$node" "$drv"
+            return $?
         fi
-        sleep 1
+        [ -w "$drv/bind" ] || return 1
+        logger -t ala1-power "Retry $n: binding ${node##*/} to ${drv##*/}"
+        if printf '%s' "${node##*/}" > "$drv/bind"; then
+            ala1_bound "$node" "$drv" && return 0
+        fi
+        [ "$n" = 3 ] || sleep "$n"
     done
-    [ -L "$node/driver" ]
+    ala1_bound "$node" "$drv"
 }
 
 boot() {
-    local i2c=/sys/bus/i2c/devices pmic child cpu policy n
+    local bus=/sys/bus/i2c pmic cpu child policy n before
     [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = 'linkfog,ala1' ] || return 0
-    pmic=$i2c/0-0020
-    cpu=$i2c/0-001c
+    pmic=$bus/devices/0-0020
+    cpu=$bus/devices/0-001c
     policy=/sys/devices/system/cpu/cpufreq/policy0
     if [ "$(cat "$pmic/name" 2>/dev/null)" != rk809 ] ||
        [ "$(cat "$cpu/name" 2>/dev/null)" != tcs4525 ]; then
         logger -p daemon.err -t ala1-power 'Unexpected I2C devices. Skipping regulator retry.'
         return 1
     fi
-    # The MFD instance number depends on driver ordering. Only use the child of this RK809.
-    set -- "$pmic"/rk808-regulator.*.auto
-    child=$1
-    if [ "$#" -ne 1 ] || [ ! -L "$pmic/driver" ] ||
-       ! ala1_probe "$child" /sys/bus/platform/drivers/rk808-regulator; then
-        logger -p daemon.err -t ala1-power 'RK809 regulator unavailable. Check dmesg.'
+
+    if [ ! -L "$pmic/driver" ] || [ ! -L "$cpu/driver" ] ||
+       [ ! -d "$policy" ]; then
+        ala1_wait_bus || return 1
+    fi
+
+    # A failed irq_chip setup leaves the I2C parent unbound and NO children.
+    before=
+    if [ ! -L "$pmic/driver" ]; then
+        before=$(date +%s)
+    fi
+    if ! ala1_probe "$pmic" "$bus/drivers/rk8xx-i2c"; then
+        logger -p daemon.err -t ala1-power 'RK809 I2C parent unavailable. Check dmesg.'
         return 1
     fi
-    if ! ala1_probe "$cpu" /sys/bus/i2c/drivers/fan53555-regulator; then
+    if [ -n "$before" ] && [ -r /sys/class/rtc/rtc0/hctosys ] &&
+       [ "$(cat /sys/class/rtc/rtc0/hctosys)" = 1 ]; then
+        ala1_keep_time "$before" || logger -p daemon.err -t ala1-power 'Failed to restore system time after RTC probe'
+    fi
+    # Discover the MFD child only after the parent has completed probing.
+    for n in 1 2 3; do
+        set -- "$pmic"/rk808-regulator.*.auto
+        [ "$#" = 1 ] && [ -d "$1" ] && break
+        [ "$n" = 3 ] || sleep 1
+    done
+    child=$1
+    if [ "$#" != 1 ] || [ ! -d "$child" ] ||
+       ! ala1_probe "$child" /sys/bus/platform/drivers/rk808-regulator; then
+        logger -p daemon.err -t ala1-power 'RK809 regulator child unavailable. Check dmesg.'
+        return 1
+    fi
+    if ! ala1_probe "$cpu" "$bus/drivers/fan53555-regulator"; then
         logger -p daemon.err -t ala1-power 'TCS4525 unavailable. Check dmesg.'
         return 1
     fi
-    for n in 1 2 3; do
-        if [ -s "$policy/scaling_driver" ] && [ -r "$policy/scaling_governor" ]; then
-            logger -t ala1-power "RK809 and TCS4525 bound, CPU $(cat "$policy/scaling_driver") / $(cat "$policy/scaling_governor")"
+    # The kernel wakes deferred consumers when their suppliers bind.
+    for n in 1 2 3 4 5; do
+        if [ "$(cat "$policy/scaling_driver" 2>/dev/null)" = cpufreq-dt ] &&
+           [ -n "$(cat "$policy/scaling_governor" 2>/dev/null)" ] &&
+           [ -r "$policy/scaling_cur_freq" ]; then
+            logger -t ala1-power "RK809 and TCS4525 bound, CPU cpufreq-dt / $(cat "$policy/scaling_governor")"
             return 0
         fi
-        sleep 1
+        [ "$n" = 5 ] || sleep 1
     done
-    logger -p daemon.err -t ala1-power 'No CPU frequency policy after probe. Check devices_deferred.'
+    logger -p daemon.err -t ala1-power 'CPU frequency policy unavailable. Check devices_deferred.'
     return 1
 }
 POWER
+sh -n files/etc/init.d/ala1-power
 chmod 0755 files/etc/init.d/ala1-power
 ln -s ../init.d/ala1-power files/etc/rc.d/S13ala1-power
 cp files/etc/init.d/ala1-power "$diag/"
@@ -1011,7 +1070,7 @@ for file in Image boot.scr boot.cmd "$dtb"; do
     debugfs -R "dump /$file $copy" ala-boot-v3.ext4
     cmp "ala-boot/$file" "$copy"
 done
-name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v6-autogrow
+name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v7-autogrow
 img="$name.img"
 python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
 test "$(stat -c %s "$img")" -eq 1073741824
