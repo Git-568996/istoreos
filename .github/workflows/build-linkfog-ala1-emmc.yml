@@ -609,7 +609,8 @@ jobs:
         run: |
           set -euo pipefail
           gh run download 47360018085 -R Git-568996/istoreos -n ala1-emmc-3-1 -D source
-          gh api -H 'Accept: application/vnd.github.raw+json' 'repos/Git-568996/istoreos/contents/package/boot/uboot-rockchip/files/linkfog-ala1-u-boot-rockchip.bin?ref=f060b96d83de0d5d87f23e03de3779f265e9b284' > loader.bin
+          curl --fail --silent --show-error --retry 3 --location 'https://raw.githubusercontent.com/Git-568996/istoreos/f060b96d83de0d5d87f23e03de3779f265e9b284/package/boot/uboot-rockchip/files/linkfog-ala1-u-boot-rockchip.bin' -o loader.bin
+          echo '82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f  loader.bin' | sha256sum -c -
       - name: Restore the missing FIT tail and verify all eight payloads and the raw disk
         shell: bash
         run: |
