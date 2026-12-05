@@ -116,7 +116,7 @@ def publish(run_id):
                 return
         notes = (f"Linkfog ALA1 eMMC 专用，社区构建。构建记录 https://github.com/{REPO}/actions/runs/{run_id}\n\n"
                  f"* 在线升级包为 {ota}，仅用于已验证分区布局的 ALA1。请先备份、保留配置，校验不通过请停止，禁止强刷。\n"
-                 f"* 全盘线刷包为 {image}，解压后为 1 GiB，线刷会覆盖原有分区和数据。\n"
+                 f"* 全盘线刷包为 {image}，解压后为 1 GiB，线刷会覆盖原有分区和数据。首次开机将 /overlay 扩到 2 GiB，余下未分配。OTA 保持已有分区大小。\n"
                  "* 含 iStore、QuickStart、风扇应用等 23 个 LuCI 应用，不含 OLED。风扇控制取决于硬件驱动。\n"
                  "* 已完成构建和镜像离线校验，未随发布自动执行实机刷机。校验值见 SHA256SUMS 和 SHA256SUMS-ota。")
         args = ["--repo", REPO]

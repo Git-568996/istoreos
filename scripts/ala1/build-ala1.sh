@@ -4,7 +4,7 @@ set -Eeuo pipefail
 export LC_ALL=C TZ=UTC
 umask 022
 # Local builds use a pinned board source. Actions builds the triggering or candidate revision.
-base=${ALA1_BASE_SHA:-42c15fced2714e0fc2e6510324b33a9bb1622dd5}
+base=${ALA1_BASE_SHA:-256cbe428877238b4f4e1c26d8509b7bd9887fb0}
 upstream=${ALA1_UPSTREAM_SHA:-}
 [[ $base =~ ^[0-9a-f]{40}$ ]] || exit 2
 ubsha=82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f
@@ -664,7 +664,10 @@ static uint32_t crc(const byte *p, size_t n)
     }
     return ~r;
 }
-static uint64_t data_end(uint64_t n) { return (n/M-1)*M; } // exclusive
+// The GPT spans the entire eMMC. Only the 1 GiB seed has a short p3.
+// On physical eMMC reserve exactly 2 GiB for overlay; do not allocate p4.
+enum { OVERLAY_SECTORS = 2048*M, OVERLAY_END = FIRST+OVERLAY_SECTORS };
+static uint64_t data_end(uint64_t n) { return n==SEED ? SEED-M : OVERLAY_END; }
 static void geometry(struct gpt *g, uint64_t n)
 {
     memcpy(g->mbr, seed_mbr, S);
@@ -789,13 +792,24 @@ int main(int argc, char **argv)
     CHECK(argc==1 && !board_disk(&n));
 #endif
     CHECK(n>=SEED && n<=UINT32_MAX);
+    CHECK(n==SEED || n>=OVERLAY_END+33);
     geometry(&old,SEED);
     geometry(&next,n);
     if (primary(&next) && backup(&next,n)) {
         puts("ala1-grow: GPT already matches device, no changes");
         return 0;
     }
-    CHECK(n>=SEED+M && primary(&old) && backup(&old,SEED));
+    // An OTA keeps the old GPT, PARTUUIDs and filesystem. Never shrink it.
+    // Skip only a formatted partition on a different image's disk UUID.
+    if (!seek64(disk,S,SEEK_SET) && fread(buf,1,S,disk)==S &&
+        !memcmp(buf,"EFI PART",8) && memcmp(buf+56,old.hdr+56,16) && !same(FIRST,reset,S) &&
+        (same(FIRST+2,(const byte *)"\x10\x20\xf5\xf2",4) ||
+         (!seek64(disk,FIRST*(uint64_t)S+1080,SEEK_SET) &&
+          fread(buf,1,2,disk)==2 && buf[0]==0x53 && buf[1]==0xef))) {
+        puts("ala1-grow: existing overlay, no changes");
+        return 0;
+    }
+    CHECK(n>=OVERLAY_END+33 && primary(&old) && backup(&old,SEED));
     CHECK(same(FIRST,reset,S));
 #ifndef FILE_TEST
     CHECK(!prepare(n));
@@ -857,6 +871,9 @@ def setup(file,n):
         for lba in (64,16384,65536,327680,start-1):
             put(f,lba,b"preserved payload")
         if n>seed: put(f,n-1,b"unrelated stale GPT")
+        if n>5570560+33:
+            put(f,5570560,b"unallocated sentinel")
+            put(f,n-34,b"unallocated sentinel")
 def snapshot(file,n):
     with file.open("rb") as f:
         return hashlib.sha256(b"".join(at(f,lba,size*S) for lba,size in
@@ -867,7 +884,9 @@ def run(file,ok):
     return r.stdout
 def verify(file,n):
     last=n-1
-    end=(n//2048-1)*2048-1
+    end=seed-2048-1 if n==seed else start+4194304-1
+    if n!=seed:
+        assert end==5570559 and n-34>=end and not any(table[3*128:])
     expected=bytearray(table)
     struct.pack_into("<Q",expected,2*128+40,end)
     pm=bytearray(mbr)
@@ -878,6 +897,8 @@ def verify(file,n):
         for lba in (64,16384,65536,327680,start-1):
             assert at(f,lba,17)==b"preserved payload"
         if n!=seed: assert not any(at(f,seed-33,33*S))
+        if n>5570560+33:
+            assert at(f,5570560,20)==at(f,n-34,20)==b"unallocated sentinel"
         for addr,peer,offset in [(1,last,2),(last,1,n-33)]:
             h=bytearray(at(f,addr))
             assert h[:8]==b"EFI PART" and h[56:72]==disk.bytes_le
@@ -891,13 +912,31 @@ def verify(file,n):
         assert "No problems found" in result.stdout,result
     print("Verified",n,"sectors, data",(end+1-start)//2048,"MiB")
 with tempfile.TemporaryDirectory(dir=".") as temp:
-    for n in (2097152,15269888,61071360,122142723):
+    for n in (2097152,5570593,15269888,61071360,122142723):
         file=Path(temp)/str(n)
         setup(file,n)
         print(run(file,True).strip())
         verify(file,n)
         saved=snapshot(file,n)
         assert "no changes" in run(file,True) and saved==snapshot(file,n)
+    for n in (4194304,5570592):
+        file=Path(temp)/str(n)
+        setup(file,n)
+        saved=snapshot(file,n)
+        run(file,False)
+        assert saved==snapshot(file,n)
+        print("Undersized disk refused",n)
+    # Model an existing v8 layout. The filesystem is already in use.
+    n=61071360
+    file=Path(temp)/"old-overlay"
+    setup(file,n)
+    with file.open("r+b") as f:
+        put(f,start,b"formatted data")
+        put(f,start+2,b"\x10\x20\xf5\xf2")
+        f.seek(512+56); f.write(b"other GPT uuid!!")
+    saved=snapshot(file,n)
+    assert "existing overlay" in run(file,True) and saved==snapshot(file,n)
+    print("Existing formatted overlay left untouched")
     for label,lba in [("non-factory data",start),("damaged mirror",seed-1),("extra partition",3),
                       ("wrong primary",1),("foreign MBR",0),("modified table",2)]:
         n=61071360
@@ -1062,15 +1101,31 @@ if [ ! -e /etc/ala1-services-initialized ]; then
     if [ "$(uci -q get linkease.@linkease[0].enabled)" = 1 ] && ! uci -q get linkease.@linkease[0].token >/dev/null; then
         uci -q set linkease.@linkease[0].enabled=0 && uci -q commit linkease
     fi
-    # Never open an unauthenticated terminal on an unconfigured installation.
-    if grep -q '^root::' /etc/shadow; then
-        /etc/init.d/ttyd disable
+    # Serve the terminal on LAN only. The login gate remains closed until a
+    # real password exists, even if root is reset after the first boot.
+    if [ "$(uci -q get ttyd.@ttyd[0].command)" = /bin/login ]; then
+        uci -q set ttyd.@ttyd[0].interface='@lan'
+        uci -q set ttyd.@ttyd[0].check_origin=1
+        uci -q set ttyd.@ttyd[0].command='/usr/libexec/ala1-ttyd-login'
+        uci -q commit ttyd
     fi
     touch /etc/ala1-services-initialized
 fi
 exit 0
 SERVICE_DEFAULTS
 chmod 0755 files/etc/uci-defaults/98-ala1-services
+mkdir -p files/usr/libexec
+cat > files/usr/libexec/ala1-ttyd-login <<'TTY_LOGIN'
+#!/bin/sh
+if ! awk -F: '$1=="root" && $2 ~ /^\$/ && length($2)>12 {ok=1} END{exit !ok}' /etc/shadow; then
+    echo "Set the root password in LuCI before using Terminal."
+    sleep 4
+    exit 1
+fi
+exec /bin/login
+TTY_LOGIN
+chmod 0755 files/usr/libexec/ala1-ttyd-login
+sh -n files/usr/libexec/ala1-ttyd-login
 cat > files/etc/uci-defaults/99-ala1-kmods <<'ALA1_KMODS'
 #!/bin/sh
 # This ALA1 build's ABI was never published by the 25.12.6 mirrors.
@@ -1347,6 +1402,7 @@ done
 grep -Eq '^squashfs-root/etc/rc.d/S[0-9]+quickstart$' "$diag/root-files.txt"
 if grep -Eq '^luci-app-oled |^lcdsimple ' "$diag/packages.manifest"; then exit 1; fi
 unsquashfs -cat "$root" usr/share/ala1/build-id | cmp - "$diag/build-id"
+unsquashfs -cat "$root" usr/libexec/ala1-ttyd-login | cmp - files/usr/libexec/ala1-ttyd-login
 unsquashfs -cat "$root" etc/uci-defaults/99-ala1-kmods | cmp - files/etc/uci-defaults/99-ala1-kmods
 unsquashfs -cat "$root" lib/upgrade/platform.sh | cmp - "$diag/platform.sh"
 unsquashfs -cat "$root" lib/upgrade/ota.sh | cmp - "$diag/ota.sh"
@@ -1426,7 +1482,7 @@ for file in Image boot.scr boot.cmd "$dtb"; do
     debugfs -R "dump /$file $copy" ala-boot-v3.ext4
     cmp "ala-boot/$file" "$copy"
 done
-name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v8-autogrow
+name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v9-overlay2g
 img="$name.img"
 python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
 test "$(stat -c %s "$img")" -eq 1073741824
@@ -1443,7 +1499,7 @@ sha256sum -c SHA256SUMS
 cp "$diag/layout.txt" "$diag/packages.manifest" "$diag/source.txt" "$diag/feeds.conf" .
 printf '%s\n' 'Linkfog ALA1 eMMC only. 1 GiB factory image. Back up before whole-disk flashing.' \
     'Write the decompressed .img at offset zero. Do not interrupt first boot.' \
-    'Before mounting overlay, ala1-grow relocates GPT and grows the empty data partition. Check dmesg and df -h /overlay.' > READ-ME-FIRST.txt
+    'Before mounting overlay, ala1-grow relocates GPT and sets empty p3 to 2 GiB. Remaining space stays unallocated. OTA preserves the existing partition size.' > READ-ME-FIRST.txt
 # Remember the upstream publication visible when this build was started.
 cp "$diag/upstream-release.txt" .
 # The separate OTA file carries OpenWrt's fwtool board metadata AFTER gzip.

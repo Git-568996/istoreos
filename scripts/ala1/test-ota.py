@@ -75,6 +75,8 @@ dd() { cat >/dev/null; case "$1" in of=./disk/*) echo "$*" >> writes ;; esac; }
 reject() { if "$@"; then echo "unexpected success: $*"; exit 1; fi; }
 SAVE_CONFIG=1 SAVE_PARTITIONS=1
 platform_check_image image
+echo 4194304 > sys/mmcblk1/mmcblk1p3/size
+platform_check_image image
 SAVE_CONFIG=0 reject platform_check_image image
 SAVE_PARTITIONS=0 reject platform_check_image image
 echo linkfog,ala2 > tmp/sysinfo/board_name
