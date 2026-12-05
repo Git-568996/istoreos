@@ -1,9 +1,18 @@
 name: Linkfog ALA1 iStoreOS 25.12 eMMC
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Full build, or repair the pinned run 3 disk without recompiling"
+        type: choice
+        default: full
+        options:
+          - full
+          - repair_v3
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ala1-emmc-${{ github.repository }}
@@ -11,6 +20,7 @@ concurrency:
 
 jobs:
   build:
+    if: inputs.mode == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
@@ -35,8 +45,8 @@ jobs:
           set -Eeuo pipefail
           export LC_ALL=C TZ=UTC
           umask 022
-          base=8500192e645666060eb943656dbd50bb70c3d36e
-          ubsha=7ffedc0362ad49683c30db88d44196bd3ef1f166ca08b1e644e765d5ca51cfa9
+          base=f060b96d83de0d5d87f23e03de3779f265e9b284
+          ubsha=82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f
           top=$(pwd -P)
           [[ $EUID != 0 && $top != *" "* ]] || { echo "Use a non-root account and a path without spaces"; exit 1; }
           mkdir -p "$top/diagnostics"
@@ -412,7 +422,7 @@ jobs:
 
           M = 1024 * 1024
           S = 512
-          UBOOT = "7ffedc0362ad49683c30db88d44196bd3ef1f166ca08b1e644e765d5ca51cfa9"
+          UBOOT = "82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
           BOOT = "bc13c2ff-59e6-4262-a352-b275fd6f7172"
           LINUX = "0fc63daf-8483-4772-8e79-3d69d8477de4"
           # iStoreOS export_bootdevice expects the GPT disk ID to end in 00 and root in 02.
@@ -428,9 +438,68 @@ jobs:
           def crc(data):
               return binascii.crc32(data) & 0xffffffff
 
+          LOADER_SIZE=9563064
+
+          def check_fit(loader):
+              def need(ok, msg):
+                  if not ok:
+                      raise ValueError("ALA1 FIT: "+msg)
+              def word(blob, pos):
+                  return struct.unpack_from(">I",blob,pos)[0]
+              start=0x800000-0x8000
+              f=loader[start:]
+              need(loader[:4]==b"RKNS" and f[:4]==bytes.fromhex("d00dfeed"),"bad RKNS/FIT header")
+              size,cur,strings=struct.unpack_from(">III",f,4)
+              need(cur<strings<size<=len(f) and size%4==0,"metadata bounds")
+              nodes={}
+              stack=[]
+              while cur<strings:
+                  tag=word(f,cur)
+                  cur+=4
+                  if tag==1:
+                      end=f.index(b'\x00',cur,strings)
+                      stack.append(f[cur:end].decode("ascii"))
+                      nodes["/".join(stack)]={}
+                      cur=(end+4)&~3
+                  elif tag==2:
+                      need(bool(stack),"unbalanced FIT nodes")
+                      stack.pop()
+                  elif tag==3:
+                      n,key=struct.unpack_from(">II",f,cur)
+                      cur+=8
+                      need(cur+n<=strings and strings+key<size and stack,"property bounds")
+                      k=strings+key
+                      name=f[k:f.index(b'\x00',k,size)].decode("ascii")
+                      nodes["/".join(stack)][name]=f[cur:cur+n]
+                      cur=(cur+n+3)&~3
+                  elif tag==4:
+                      continue
+                  elif tag==9:
+                      break
+                  else:
+                      raise ValueError("Bad FIT tag")
+              need(tag==9 and not stack,"incomplete FIT")
+              expected={"u-boot","fdt-1"}|{"atf-"+str(i) for i in range(1,7)}
+              need({p[8:] for p in nodes if p.startswith('/images/') and p.count('/')==2}==expected,"unexpected image list")
+              last=size
+              for name in sorted(expected,key=lambda name:word(nodes['/images/'+name]['data-offset'],0)):
+                  path="/images/"+name
+                  node=nodes[path]
+                  off=size+word(node["data-offset"],0)
+                  n=word(node["data-size"],0)
+                  need(n>0 and last<=off and off+n<=len(f),name+" truncated or overlapping, expected end at disk offset "+hex(0x800000+off+n))
+                  data=f[off:off+n]
+                  h=nodes[path+"/hash"]
+                  need(h["algo"]==b"sha256\x00" and hashlib.sha256(data).digest()==h["value"],name+" SHA-256 mismatch")
+                  if name=="fdt-1":
+                      need(data[:4]==bytes.fromhex("d00dfeed") and word(data,4)==n and b'linkfog,ala1\x00' in data,"wrong board DTB")
+                  print("FIT OK",name,n,hashlib.sha256(data).hexdigest())
+                  last=off+n
+              need(last==len(f) and len(loader)==LOADER_SIZE and hashlib.sha256(loader).hexdigest()==UBOOT,"full loader length or digest")
+
           def build(dst, loader, boot, root):
               u = loader.read_bytes()
-              check(hashlib.sha256(u).hexdigest() == UBOOT, "unexpected U-Boot")
+              check_fit(u)
               check(u[:4] == b"RKNS" and u[8*M-32768:8*M-32764] == bytes.fromhex("d00dfeed"), "loader layout")
               check(boot.stat().st_size == 128*M, "boot size")
               with boot.open("rb") as f:
@@ -496,7 +565,7 @@ jobs:
           if __name__ == "__main__":
               build(*map(Path, sys.argv[1:]))
           PYTHON
-          name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs
+          name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v4
           img="$name.img"
           python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
           sgdisk -p "$img" | tee -a "$diag/layout.txt"
@@ -507,6 +576,7 @@ jobs:
           cd "$top/firmware"
           gzip -t "$img.gz"
           sha256sum "$img.gz" > SHA256SUMS
+          sha256sum "$top/ala1-src/$img" | sed "s|  .*/|  |" > SHA256SUMS-raw.txt
           sha256sum -c SHA256SUMS
           cp "$diag/layout.txt" "$diag/packages.manifest" .
           echo "Verified image files: $top/firmware"
@@ -525,4 +595,147 @@ jobs:
           name: ala1-logs-${{ github.run_number }}-${{ github.run_attempt }}
           path: diagnostics/
           if-no-files-found: warn
+          retention-days: 14
+
+  repair:
+    if: inputs.mode == 'repair_v3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch the verified v3 artifact and the complete ALA1 bootloader
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 47360018085 -R Git-568996/istoreos -n ala1-emmc-3-1 -D source
+          gh api -H 'Accept: application/vnd.github.raw+json' 'repos/Git-568996/istoreos/contents/package/boot/uboot-rockchip/files/linkfog-ala1-u-boot-rockchip.bin?ref=f060b96d83de0d5d87f23e03de3779f265e9b284' > loader.bin
+      - name: Restore the missing FIT tail and verify all eight payloads and the raw disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - source loader.bin firmware <<'PYTHON'
+          from pathlib import Path
+          import struct,hashlib
+
+          OLD_SHA="7ffedc0362ad49683c30db88d44196bd3ef1f166ca08b1e644e765d5ca51cfa9"
+          UBOOT="82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
+          OLD_SIZE=9442232
+          LOADER_SIZE=9563064
+
+          def check_fit(loader):
+              def need(ok, msg):
+                  if not ok:
+                      raise ValueError("ALA1 FIT: "+msg)
+              def word(blob, pos):
+                  return struct.unpack_from(">I",blob,pos)[0]
+              start=0x800000-0x8000
+              f=loader[start:]
+              need(loader[:4]==b"RKNS" and f[:4]==bytes.fromhex("d00dfeed"),"bad RKNS/FIT header")
+              size,cur,strings=struct.unpack_from(">III",f,4)
+              need(cur<strings<size<=len(f) and size%4==0,"metadata bounds")
+              nodes={}
+              stack=[]
+              while cur<strings:
+                  tag=word(f,cur)
+                  cur+=4
+                  if tag==1:
+                      end=f.index(b'\x00',cur,strings)
+                      stack.append(f[cur:end].decode("ascii"))
+                      nodes["/".join(stack)]={}
+                      cur=(end+4)&~3
+                  elif tag==2:
+                      need(bool(stack),"unbalanced FIT nodes")
+                      stack.pop()
+                  elif tag==3:
+                      n,key=struct.unpack_from(">II",f,cur)
+                      cur+=8
+                      need(cur+n<=strings and strings+key<size and stack,"property bounds")
+                      k=strings+key
+                      name=f[k:f.index(b'\x00',k,size)].decode("ascii")
+                      nodes["/".join(stack)][name]=f[cur:cur+n]
+                      cur=(cur+n+3)&~3
+                  elif tag==4:
+                      continue
+                  elif tag==9:
+                      break
+                  else:
+                      raise ValueError("Bad FIT tag")
+              need(tag==9 and not stack,"incomplete FIT")
+              expected={"u-boot","fdt-1"}|{"atf-"+str(i) for i in range(1,7)}
+              need({p[8:] for p in nodes if p.startswith('/images/') and p.count('/')==2}==expected,"unexpected image list")
+              last=size
+              for name in sorted(expected,key=lambda name:word(nodes['/images/'+name]['data-offset'],0)):
+                  path="/images/"+name
+                  node=nodes[path]
+                  off=size+word(node["data-offset"],0)
+                  n=word(node["data-size"],0)
+                  need(n>0 and last<=off and off+n<=len(f),name+" truncated or overlapping, expected end at disk offset "+hex(0x800000+off+n))
+                  data=f[off:off+n]
+                  h=nodes[path+"/hash"]
+                  need(h["algo"]==b"sha256\x00" and hashlib.sha256(data).digest()==h["value"],name+" SHA-256 mismatch")
+                  if name=="fdt-1":
+                      need(data[:4]==bytes.fromhex("d00dfeed") and word(data,4)==n and b'linkfog,ala1\x00' in data,"wrong board DTB")
+                  print("FIT OK",name,n,hashlib.sha256(data).hexdigest())
+                  last=off+n
+              need(last==len(f) and len(loader)==LOADER_SIZE and hashlib.sha256(loader).hexdigest()==UBOOT,"full loader length or digest")
+          import gzip,sys,shutil,zipfile
+          from pathlib import Path
+          # Insert FIT verifier above this section in the portable workflow.
+          V3_GZ="147cea6f5df417b3cce127d4e12cc14a616d31b03195f06cacc4d11e4ea8a1fc"
+          V3_RAW="9d2f4ad60292cdd682e14cc5fc93266e78944747d2ff10f9d02dac2686572e96"
+          V3_NAME="istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs.img.gz"
+          V4_NAME=V3_NAME.replace('.img.gz','-v4.img')
+          src,loaderfile,dest=map(Path,sys.argv[1:4])
+          loader=loaderfile.read_bytes()
+          check_fit(loader)
+          old=src/V3_NAME
+          if hashlib.sha256(old.read_bytes()).hexdigest()!=V3_GZ:raise ValueError("Wrong v3 source")
+          dest.mkdir(parents=True,exist_ok=True)
+          raw=dest/V4_NAME
+          oldhash=hashlib.sha256()
+          newhash=hashlib.sha256()
+          off=32768+OLD_SIZE
+          end=32768+len(loader)
+          with gzip.open(old,'rb') as inp, raw.open('xb') as out:
+              prefix=inp.read(16<<20)
+              if prefix[32768:off]!=loader[:OLD_SIZE] or any(prefix[off:end]):raise ValueError("Unexpected old FIT region")
+              fixed=prefix[:off]+loader[OLD_SIZE:]+prefix[end:]
+              oldhash.update(prefix)
+              newhash.update(fixed)
+              out.write(fixed)
+              while block:=inp.read(4<<20):
+                  oldhash.update(block)
+                  newhash.update(block)
+                  out.write(block)
+          if oldhash.hexdigest()!=V3_RAW or raw.stat().st_size!=2721*1024**2:raise ValueError("Unexpected base disk")
+          print("v4 raw SHA256",newhash.hexdigest(),flush=True)
+          with raw.open('rb') as f:
+              f.seek(32768)
+              check_fit(f.read(LOADER_SIZE))
+          gz=dest/(raw.name+".gz")
+          with raw.open('rb') as inp, gz.open('xb') as fout, gzip.GzipFile(filename='',mode='wb',fileobj=fout,compresslevel=1,mtime=0) as zipout:
+              shutil.copyfileobj(inp,zipout,4<<20)
+          (dest/'SHA256SUMS').write_text(hashlib.sha256(gz.read_bytes()).hexdigest()+"  "+gz.name+"\n",encoding='ascii')
+          (dest/'SHA256SUMS-raw.txt').write_text(newhash.hexdigest()+"  "+raw.name+"\n",encoding='ascii')
+          for fn in ['packages.manifest','layout.txt']:
+              shutil.copyfile(src/fn,dest/fn)
+          print('Repaired v3 image. Changed only disk byte range [0x9093b8, 0x926bb8).')
+          PYTHON
+          cd firmware
+          sha256sum -c SHA256SUMS
+          sha256sum -c SHA256SUMS-raw.txt
+          echo '55915cc233572abca30bf0eb07a387774fa48d9b36c6f7a952a36fdb3d8595bd  istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v4.img' | sha256sum -c -
+          gzip -t *.img.gz
+      - name: Upload verified repaired image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ala1-emmc-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            firmware/*.img.gz
+            firmware/SHA256SUMS*
+            firmware/layout.txt
+            firmware/packages.manifest
+          compression-level: 0
+          if-no-files-found: error
           retention-days: 14
