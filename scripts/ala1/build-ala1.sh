@@ -4,7 +4,7 @@ set -Eeuo pipefail
 export LC_ALL=C TZ=UTC
 umask 022
 # Local builds use a pinned board source. Actions builds the triggering or candidate revision.
-base=${ALA1_BASE_SHA:-1b603854e6da6064ddf3104f78ff17ce938a8706}
+base=${ALA1_BASE_SHA:-42c15fced2714e0fc2e6510324b33a9bb1622dd5}
 upstream=${ALA1_UPSTREAM_SHA:-}
 [[ $base =~ ^[0-9a-f]{40}$ ]] || exit 2
 ubsha=82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f
@@ -70,6 +70,12 @@ src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53
 src-git video https://github.com/openwrt/video.git^094bf58da6682f895255a35a84349a79dab4bf95
 src-git store https://github.com/linkease/istore.git^a97ace34f2da358a015b094d326bba2697697f2e
 src-git third https://github.com/jjm2473/openwrt-third.git^335fa421e0fcd673a78986117981d4dfa3bf57d7
+src-git third_party https://github.com/linkease/istore-packages.git^dc60ee0b25f01dbc0a072f4a5ed1a944f7c3c053
+src-git diskman https://github.com/jjm2473/luci-app-diskman.git^8c2ef7015f6475f36e819338b20ae2a8856e4876
+src-git oaf https://github.com/jjm2473/OpenAppFilter.git^e3d8326398f20d459870a7fd035a452d6ff4346b
+src-git linkease_nas https://github.com/linkease/nas-packages.git^fc1560b939c09dd80789278614bb497b4f04f68d
+src-git linkease_nas_luci https://github.com/linkease/nas-packages-luci.git^91e2a8ed7ae1845bc41730ceb3e8d458f39a8405
+src-git jjm2473_apps https://github.com/jjm2473/openwrt-apps.git^e2e8e742f5ce3265445d0540dae2fa4c60976db5
 FEEDS
 cp feeds.conf "$diag/"
 dts=target/linux/rockchip/dts/rk3568/rk3568-linkfog-ala1.dts
@@ -909,6 +915,162 @@ cc -O2 -Wall -Wextra -Werror -DFILE_TEST "$grow/src/ala1-grow.c" -o test-grow
 python3 test-grow.py ./test-grow | tee "$diag/grow-tests.txt"
 grep -Fxq "GROW TEST PASS" "$diag/grow-tests.txt"
 cp files/lib/preinit/78_ala1_grow factory.uuid "$diag/"
+cat > ala1-check.sh <<'OTA_CHECK'
+prepare_check() {
+    local current version sum img
+    current=$(cat /usr/share/ala1/build-id) || return 255
+    echo "$current" | grep -Eq '^[0-9]{14}$' || return 255
+    rm -f /var/run/ota/ota.latest
+    fcurl --proto '=https' --proto-redir '=https' --max-time 30 --max-filesize 2048 \
+        -o /var/run/ota/ala1.index "$OTA_URL_BASE/version.latest.v2" || return 255
+    version=$(sed -n '1s/^\[ALA1-\([0-9]\{14\}\)\](.*)$/\1/p' /var/run/ota/ala1.index)
+    echo "$version" | grep -Eq '^[0-9]{14}$' || return 255
+    img="ala1-$version-sysupgrade.img.gz"
+    [ "$(head -n 1 /var/run/ota/ala1.index)" = "[ALA1-$version]($img)" ] || return 255
+    sum=$(sed -n '2s/^SHA256: //p' /var/run/ota/ala1.index)
+    echo "$sum" | grep -Eq '^[a-f0-9]{64}$' || return 255
+    printf 'Linkfog ALA1 / iStoreOS 25.12 — %s\n' "$version" > /var/run/ota/ota.log
+    [ "$version" -gt "$current" ] || return 1
+    printf '[ALA1-%s](%s)\nSHA256: %s\n' "$version" "$img" "$sum" > /var/run/ota/ota.latest
+    return 0
+}
+OTA_CHECK
+cat > ala1-guard.sh <<'OTA_GUARD'
+# This target has a fixed boot and root partition and a variable overlay.
+# Reject a layout mismatch instead of falling back to a whole-disk write.
+ala1_disk_ok() {
+    local diskdev d=/sys/block/mmcblk1
+    export_bootdevice && export_partdevice diskdev 0 || return 1
+    [ "$diskdev" = mmcblk1 ] && [ "$(cat "$d/device/type")" = MMC ] &&
+        [ "$(cat "$d/queue/logical_block_size")" = 512 ] &&
+        [ "$(cat "$d/mmcblk1p1/start")" = 65536 ] &&
+        [ "$(cat "$d/mmcblk1p1/size")" = 262144 ] &&
+        [ "$(cat "$d/mmcblk1p2/start")" = 327680 ] &&
+        [ "$(cat "$d/mmcblk1p2/size")" = 1048576 ] &&
+        [ "$(cat "$d/mmcblk1p3/start")" = 1376256 ] &&
+        [ "$(cat "$d/mmcblk1p3/size")" -ge 718848 ] &&
+        [ ! -e "$d/mmcblk1p4" ]
+}
+
+ala1_image_ok() {
+    local img="$1"
+    get_image "$img" | dd of=/tmp/ala1-header bs=512 count=512 2>/dev/null
+    part_magic_efi /tmp/ala1-header || return 1
+    get_partitions /tmp/ala1-header ala1check
+    rm -f /tmp/ala1-header
+    awk 'NR==1 && $1==1 && $2==65536 && $3==262144 {good++}
+         NR==2 && $1==2 && $2==327680 && $3==1048576 {good++}
+         NR==3 && $1==3 && $2==1376256 && $3==718848 {good++}
+         END { exit !(good==3 && NR==3) }' /tmp/partmap.ala1check
+}
+
+platform_check_image() {
+    [ "$(cat /tmp/sysinfo/board_name)" = 'linkfog,ala1' ] &&
+        [ "$SAVE_CONFIG" != 0 ] && [ "$SAVE_PARTITIONS" != 0 ] &&
+        fwtool -q -i /tmp/ala1.meta "$1" &&
+        grep -Fq '"ala1_layout":"gpt-v1"' /tmp/ala1.meta &&
+        grep -Fq '"supported_devices":["linkfog,ala1"]' /tmp/ala1.meta &&
+        ala1_disk_ok && ala1_image_ok "$1" || {
+        echo 'ALA1 requires a matching sysupgrade image, eMMC layout and Keep settings.' >&2
+        return 74
+    }
+    return 0
+}
+
+platform_do_upgrade() {
+    [ -n "$UPGRADE_BACKUP" ] && ala1_disk_ok && ala1_image_ok "$1" || {
+        echo 'ALA1 upgrade aborted before any block writes' >&2
+        return 1
+    }
+    ala1_write_partitions "$1"
+}
+OTA_GUARD
+cat > patch-ota.py <<'OTA_PATCH'
+from pathlib import Path
+from sys import argv
+root=Path('package/diy/luci-app-ota')
+upgrade=Path('target/linux/rockchip/armv8/base-files/lib/upgrade')
+def change(path,old,new):
+    s=path.read_text()
+    if s.count(old)!=1: raise SystemExit("Review upstream OTA change: "+str(path))
+    path.write_text(s.replace(old,new))
+change(upgrade/'ota.sh','case "$board" in','''case "$board" in
+    linkfog,ala1)
+        export -n OTA_URL_BASE="https://github.com/Git-568996/istoreos/releases/latest/download"
+        ;;''')
+bin=root/'root/bin/ota'
+change(bin,'\nshift\n','\n[ "$#" -eq 0 ] || shift\n')
+s=bin.read_text()
+a=s.index('prepare_check() {')
+b=s.index('\ndo_check() {',a)
+bin.write_text(s[:a]+Path('ala1-check.sh').read_text()+'\n'+s[b:])
+change(bin,'fcurl --connect-timeout 5 --progress-bar','fcurl --proto "=https" --proto-redir "=https" --connect-timeout 10 --progress-bar')
+controller=root/'luasrc/controller/admin/ota.lua'
+change(controller,'local keep = (http.formvalue("keep") == "1") and "" or "-n"','local keep = "" -- ALA1: retain GPT, data and settings')
+change(controller,'if not image_supported(image_tmp) then','''if os.execute("ota progress >/dev/null 2>&1 && cd /tmp && test -s firmware.img.sha256sum && test \\"$(sha256sum firmware.img | cut -d' ' -f1)\\" = \\"$(cat firmware.img.sha256sum)\\"") ~= 0 or not image_supported(image_tmp) then''')
+change(root/'luasrc/view/admin_system/ota.htm','id="keep" checked="checked"','id="keep" checked="checked" disabled="disabled"')
+platform=upgrade/'platform.sh'
+s=platform.read_text()
+assert 'REQUIRE_IMAGE_METADATA=1' in s and 'platform_do_upgrade()' in s
+# Restrict the upstream per-partition upgrade loop to BOOT and SquashFS.
+# Retain the on-disk U-Boot, both GPT headers, all PARTUUIDs and overlay.
+a=s.index('platform_check_image()')
+b=s.index('platform_do_upgrade()')
+assert 'Skip partition' in s[b:] and 'get_image "$@" | dd of="/dev/$partdev"' in s[b:]
+platform.write_text(s[:a]+Path('ala1-guard.sh').read_text()+'''
+ala1_write_partitions() {
+    local part start size partdev
+    sync
+    while read -r part start size; do
+        case "$part" in
+            1|2) ;;
+            3) continue ;;
+            *) return 1 ;;
+        esac
+        export_partdevice partdev "$part" && [ "$partdev" = "mmcblk1p$part" ] &&
+            [ -b "/dev/$partdev" ] || return 1
+        v "ALA1: upgrading $partdev"
+        get_image "$@" | dd of="/dev/$partdev" ibs=512 obs=1M skip="$start" count="$size" conv=fsync || return 1
+    done < /tmp/partmap.ala1check
+    sync
+}
+''')
+assert 'of="/dev/$diskdev"' not in platform.read_text()
+assert 'RESET000' not in platform.read_text()
+OTA_PATCH
+python3 patch-ota.py
+ota_root=package/diy/luci-app-ota
+upgrade_root=target/linux/rockchip/armv8/base-files/lib/upgrade
+sh -n "$ota_root/root/bin/ota"
+sh -n "$upgrade_root/platform.sh"
+sh -n "$upgrade_root/ota.sh"
+build_id=$(date -u +%Y%m%d%H%M%S)
+marker=$(curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --max-time 30 https://fw.koolcenter.com/iStoreOS/easepi-r1/ |
+    sed -nE 's/.*href="istoreos-25[.]12[.][0-9]+-([0-9]{10})-easepi-r1-squashfs[.]img[.]gz".*/\1/p' | sort -r | sed -n '1p') || marker=
+[[ "$marker" =~ ^[0-9]{10}$ ]] || marker=2026112721
+printf '%s\n' "$marker" > "$diag/upstream-release.txt"
+mkdir -p files/usr/share/ala1
+printf '%s\n' "$build_id" > files/usr/share/ala1/build-id
+cp files/usr/share/ala1/build-id "$diag/"
+cp "$upgrade_root/platform.sh" "$upgrade_root/ota.sh" "$ota_root/root/bin/ota" "$diag/"
+# Keep the optional remote access agent off until the administrator enables it.
+mkdir -p files/etc/uci-defaults
+cat > files/etc/uci-defaults/98-ala1-services <<'SERVICE_DEFAULTS'
+#!/bin/sh
+[ "$(cat /tmp/sysinfo/board_name)" = 'linkfog,ala1' ] || exit 0
+if [ ! -e /etc/ala1-services-initialized ]; then
+    if [ "$(uci -q get linkease.@linkease[0].enabled)" = 1 ] && ! uci -q get linkease.@linkease[0].token >/dev/null; then
+        uci -q set linkease.@linkease[0].enabled=0 && uci -q commit linkease
+    fi
+    # Never open an unauthenticated terminal on an unconfigured installation.
+    if grep -q '^root::' /etc/shadow; then
+        /etc/init.d/ttyd disable
+    fi
+    touch /etc/ala1-services-initialized
+fi
+exit 0
+SERVICE_DEFAULTS
+chmod 0755 files/etc/uci-defaults/98-ala1-services
 ./scripts/feeds update -a
 while read -r _ name spec; do
     test "$(git -C "feeds/$name" rev-parse HEAD)" = "${spec##*^}"
@@ -939,15 +1101,163 @@ CONFIG_PACKAGE_xz-utils=y
 CONFIG_PACKAGE_xz=y
 CONFIG_PACKAGE_tar=y
 CONFIG_PACKAGE_luci-lib-taskd=y
-CONFIG_PACKAGE_luci-app-store=y
 CONFIG_PACKAGE_luci-theme-argon=y
 CONFIG_PACKAGE_uhttpd=y
 CONFIG_PACKAGE_uhttpd-mod-ubus=y
 CONFIG_LUCI_LANG_zh_Hans=y
+# Official EasePi R1 25.12.6, 2026112721. Keep the ALA1 device profile.
+# CONFIG_PACKAGE_dnsmasq is not set
+# CONFIG_PACKAGE_ip-tiny is not set
+# CONFIG_PACKAGE_luci-app-oled is not set
+# CONFIG_PACKAGE_lcdsimple is not set
+CONFIG_DOCKER_NET_ENCRYPT=y
+CONFIG_DOCKER_NET_MACVLAN=y
+CONFIG_DOCKER_NET_OVERLAY=y
+CONFIG_DOCKER_NET_TFTP=y
+CONFIG_DOCKER_OPTIONAL_FEATURES=y
+CONFIG_DOCKER_STO_BTRFS=y
+CONFIG_DOCKER_STO_EXT4=y
+CONFIG_KERNEL_CGROUP_DEVICE=y
+CONFIG_KERNEL_CGROUP_FREEZER=y
+CONFIG_KERNEL_CGROUP_HUGETLB=y
+CONFIG_KERNEL_CGROUP_PERF=y
+CONFIG_PACKAGE_dnsmasq_full_auth=y
+CONFIG_PACKAGE_dnsmasq_full_conntrack=y
+CONFIG_PACKAGE_dnsmasq_full_dhcp=y
+CONFIG_PACKAGE_dnsmasq_full_dhcpv6=y
+CONFIG_PACKAGE_dnsmasq_full_dnssec=y
+CONFIG_PACKAGE_dnsmasq_full_ipset=y
+CONFIG_PACKAGE_dnsmasq_full_nftset=y
+CONFIG_PACKAGE_dnsmasq_full_noid=y
+CONFIG_PACKAGE_dnsmasq_full_tftp=y
+CONFIG_SAMBA4_SERVER_AVAHI=y
+CONFIG_SAMBA4_SERVER_NETBIOS=y
+CONFIG_SAMBA4_SERVER_VFS=y
+CONFIG_SAMBA4_SERVER_WSDD2=y
+CONFIG_PACKAGE_luci-app-argon-config=y
+CONFIG_PACKAGE_luci-app-cifs-mount=y
+CONFIG_PACKAGE_luci-app-cpufreq=y
+CONFIG_PACKAGE_luci-app-ddns=y
+CONFIG_PACKAGE_luci-app-ddnsto=y
+CONFIG_PACKAGE_luci-app-diskman=y
+CONFIG_PACKAGE_luci-app-dockerman=y
+CONFIG_PACKAGE_luci-app-fan=y
+CONFIG_PACKAGE_luci-app-filetransfer=y
+CONFIG_PACKAGE_luci-app-firewall=y
+CONFIG_PACKAGE_luci-app-linkease=y
+CONFIG_PACKAGE_luci-app-mergerfs=y
+CONFIG_PACKAGE_luci-app-nfs=y
+CONFIG_PACKAGE_luci-app-oaf=y
+CONFIG_PACKAGE_luci-app-ota=y
+CONFIG_PACKAGE_luci-app-package-manager=y
+CONFIG_PACKAGE_luci-app-quickstart=y
+CONFIG_PACKAGE_luci-app-samba4=y
+CONFIG_PACKAGE_luci-app-store=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+CONFIG_PACKAGE_luci-app-unishare=y
+CONFIG_PACKAGE_luci-app-upnp=y
+CONFIG_PACKAGE_luci-app-wol=y
+CONFIG_PACKAGE_quickstart=y
+CONFIG_PACKAGE_luci-compat=y
+CONFIG_PACKAGE_luci-lib-fs=y
+CONFIG_PACKAGE_luci-lib-ipkg=y
+CONFIG_PACKAGE_luci-lib-mac-vendor=y
+CONFIG_PACKAGE_luci-lib-linkeasefile=y
+CONFIG_PACKAGE_docker=y
+CONFIG_PACKAGE_dockerd=y
+CONFIG_PACKAGE_docker-compose=y
+CONFIG_PACKAGE_containerd=y
+CONFIG_PACKAGE_runc=y
+CONFIG_PACKAGE_kmod-veth=y
+CONFIG_PACKAGE_kmod-br-netfilter=y
+CONFIG_PACKAGE_iptables-nft=y
+CONFIG_PACKAGE_samba4-server=y
+CONFIG_PACKAGE_nfs-kernel-server=y
+CONFIG_PACKAGE_nfs-utils=y
+CONFIG_PACKAGE_webdav2=y
+CONFIG_PACKAGE_unishare=y
+CONFIG_PACKAGE_linkease=y
+CONFIG_PACKAGE_ddnsto=y
+CONFIG_PACKAGE_coreutils-stat=y
+CONFIG_PACKAGE_htop=y
+CONFIG_PACKAGE_lsblk=y
+CONFIG_PACKAGE_parted=y
+CONFIG_PACKAGE_smartmontools=y
+CONFIG_PACKAGE_smartd=y
+CONFIG_PACKAGE_smartmontools-drivedb=y
+CONFIG_PACKAGE_btrfs-progs=y
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_kmod-usb-storage-extras=y
+CONFIG_PACKAGE_usbutils=y
+CONFIG_PACKAGE_kmod-fs-btrfs=y
+CONFIG_PACKAGE_kmod-fs-cifs=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-ntfs3=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-nls-cp936=y
+CONFIG_PACKAGE_ntfs3-mount=y
+CONFIG_PACKAGE_kmod-fs-nfs=y
+CONFIG_PACKAGE_kmod-fs-nfs-v3=y
+CONFIG_PACKAGE_kmod-fs-nfs-v4=y
+CONFIG_PACKAGE_kmod-fs-nfsd=y
+CONFIG_PACKAGE_ddns-scripts=y
+CONFIG_PACKAGE_ddns-scripts-services=y
+CONFIG_PACKAGE_ddns-scripts-cloudflare=y
+CONFIG_PACKAGE_ddns-scripts-dnspod=y
+CONFIG_PACKAGE_ddns-scripts_aliyun=y
+CONFIG_PACKAGE_miniupnpd-nftables=y
+CONFIG_PACKAGE_appfilter=y
+CONFIG_PACKAGE_kmod-oaf=y
+CONFIG_PACKAGE_ttyd=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_ca-certificates=y
+CONFIG_PACKAGE_wget-ssl=y
+CONFIG_PACKAGE_fwtool=y
+CONFIG_PACKAGE_partx-utils=y
+CONFIG_PACKAGE_luci-proto-wireguard=y
+CONFIG_PACKAGE_kmod-wireguard=y
+CONFIG_PACKAGE_wireguard-tools=y
+CONFIG_PACKAGE_dnsmasq-full=y
+CONFIG_PACKAGE_luci-app-diskman_INCLUDE_btrfs_progs=y
+CONFIG_PACKAGE_luci-app-diskman_INCLUDE_lsblk=y
+CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-cifs-mount-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-ddnsto-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-dockerman-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-fan-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-filetransfer-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-linkease-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-mergerfs-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-nfs-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-oaf-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-ota-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-quickstart-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-unishare-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
+CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
 CONFIG
 make defconfig
 grep -A24 -E '^[[:space:]]*(menu)?config PACKAGE_(luci-app-store|tar|xz|luci-lib-taskd)$' tmp/.config-package.in > "$diag/store-depends.txt" || true
 cp .config "$diag/dot-config.txt"
+# Verify the actual selection after dependency resolution and after packaging.
+apps=(luci-app-argon-config luci-app-cifs-mount luci-app-cpufreq luci-app-ddns luci-app-ddnsto luci-app-diskman luci-app-dockerman luci-app-fan luci-app-filetransfer luci-app-firewall luci-app-linkease luci-app-mergerfs luci-app-nfs luci-app-oaf luci-app-ota luci-app-package-manager luci-app-quickstart luci-app-samba4 luci-app-store luci-app-ttyd luci-app-unishare luci-app-upnp luci-app-wol)
+required=("${apps[@]}" quickstart luci-i18n-quickstart-zh-cn luci-i18n-ota-zh-cn docker dockerd docker-compose samba4-server ttyd luci-compat luci-lib-taskd curl ca-certificates)
+printf '%s\n' "${apps[@]}" > "$diag/ala1-apps.txt"
+for pkg in "${required[@]}"; do
+    grep -Fxq "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Missing after defconfig: $pkg"; exit 1; }
+done
+! grep -Eq '^CONFIG_PACKAGE_(luci-app-oled|lcdsimple)=y' .config || exit 1
+
 ./scripts/diffconfig.sh > "$diag/diffconfig.txt"
 for item in TARGET_rockchip_armv8_DEVICE_linkfog_ala1=y TARGET_KERNEL_PARTSIZE=128 \
             TARGET_ROOTFS_PARTSIZE=512 TARGET_ROOTFS_SQUASHFS=y PACKAGE_kmod-r8169=y \
@@ -976,7 +1286,7 @@ done
 manifest=(bin/targets/rockchip/armv8/*linkfog_ala1*.manifest)
 test "${#manifest[@]}" = 1
 cp "${manifest[0]}" "$diag/packages.manifest"
-for pkg in ala1-grow istoreos-files kmod-r8169 kmod-nvme uhttpd uhttpd-mod-ubus luci-app-store luci-mod-network luci-mod-system; do
+for pkg in "${required[@]}" ala1-grow istoreos-files kmod-r8169 kmod-nvme uhttpd uhttpd-mod-ubus luci-app-store luci-mod-network luci-mod-system; do
     grep -q "^$pkg " "$diag/packages.manifest" || { echo "Missing from manifest: $pkg"; exit 1; }
 done
 # Only the new raw disk below is published. The native FIT is an intermediate.
@@ -1001,6 +1311,26 @@ assert elf[:6]==b"\x7fELF\x02\x01" and elf[18:20]==b"\xb7\x00"
 assert uuid.UUID(pathlib.Path("factory.uuid").read_text().strip()).bytes_le in elf
 assert b"/dev/mmcblk1p3" in elf and b"linkfog,ala1" in elf
 CHECK_GROW
+for f in usr/sbin/quickstart etc/config/quickstart etc/init.d/quickstart \
+         usr/lib/lua/luci/controller/quickstart.lua usr/lib/lua/luci/view/quickstart/home.htm \
+         usr/lib/lua/luci/controller/store.lua usr/share/luci/menu.d/luci-app-quickstart.json \
+         www/luci-static/quickstart/app.js www/luci-static/istore/index.js \
+         usr/bin/docker usr/bin/dockerd usr/lib/lua/luci/controller/admin/luci-fan.lua \
+         usr/lib/lua/luci/controller/admin/ota.lua bin/ota usr/bin/fwtool; do
+    grep -Fxq "squashfs-root/$f" "$diag/root-files.txt" || { echo "::error::Missing $f"; exit 1; }
+done
+grep -Eq '^squashfs-root/etc/rc.d/S[0-9]+quickstart$' "$diag/root-files.txt"
+if grep -Eq '^luci-app-oled |^lcdsimple ' "$diag/packages.manifest"; then exit 1; fi
+unsquashfs -cat "$root" usr/share/ala1/build-id | cmp - "$diag/build-id"
+unsquashfs -cat "$root" lib/upgrade/platform.sh | cmp - "$diag/platform.sh"
+unsquashfs -cat "$root" lib/upgrade/ota.sh | cmp - "$diag/ota.sh"
+unsquashfs -cat "$root" bin/ota | cmp - "$diag/ota"
+unsquashfs -cat "$root" usr/sbin/quickstart > "$top/quickstart-check"
+python3 - "$top/quickstart-check" <<'CHECK_QS'
+import sys
+with open(sys.argv[1],'rb') as f: h=f.read(20)
+assert h[:6]==b"\x7fELF\x02\x01" and h[18:20]==b"\xb7\x00", "QuickStart must be AArch64"
+CHECK_QS
 mkdir -p ala-boot/dtb/rockchip
 dtb=dtb/rockchip/rk3568-linkfog-ala1.dtb
 cp "$k/image-rk3568-linkfog-ala1.dtb" "ala-boot/$dtb"
@@ -1070,7 +1400,7 @@ for file in Image boot.scr boot.cmd "$dtb"; do
     debugfs -R "dump /$file $copy" ala-boot-v3.ext4
     cmp "ala-boot/$file" "$copy"
 done
-name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v7-autogrow
+name=istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v8-autogrow
 img="$name.img"
 python3 build-gpt.py "$img" "$ub" ala-boot-v3.ext4 "$root" | tee "$diag/layout.txt"
 test "$(stat -c %s "$img")" -eq 1073741824
@@ -1078,7 +1408,7 @@ sgdisk -p "$img" | tee -a "$diag/layout.txt"
 sgdisk -v "$img" | tee "$diag/gpt-check.txt"
 grep -q 'No problems found' "$diag/gpt-check.txt"
 mkdir "$top/firmware"
-gzip -n -1 -c "$img" > "$top/firmware/$img.gz"
+gzip -n -6 -c "$img" > "$top/firmware/$img.gz"
 cd "$top/firmware"
 gzip -t "$img.gz"
 sha256sum "$img.gz" > SHA256SUMS
@@ -1088,6 +1418,30 @@ cp "$diag/layout.txt" "$diag/packages.manifest" "$diag/source.txt" "$diag/feeds.
 printf '%s\n' 'Linkfog ALA1 eMMC only. 1 GiB factory image. Back up before whole-disk flashing.' \
     'Write the decompressed .img at offset zero. Do not interrupt first boot.' \
     'Before mounting overlay, ala1-grow relocates GPT and grows the empty data partition. Check dmesg and df -h /overlay.' > READ-ME-FIRST.txt
+# Remember the upstream publication visible when this build was started.
+cp "$diag/upstream-release.txt" .
+# The separate OTA file carries OpenWrt's fwtool board metadata AFTER gzip.
+# The plain factory gzip stays suitable for the Rockchip whole-disk writer.
+fwtool="$top/ala1-src/staging_dir/host/bin/fwtool"
+test -x "$fwtool"
+mkdir ota
+update="ala1-$build_id-sysupgrade.img.gz"
+cp "$img.gz" "ota/$update"
+release=$(unsquashfs -cat "$top/ala1-src/$root" etc/openwrt_release | sed -n "s/^DISTRIB_RELEASE='\([^']*\)'/\1/p")
+[[ "$release" =~ ^25\.12([.][0-9]+)?([_-][a-zA-Z0-9.-]+)?$ ]] || { echo "Unexpected release: $release"; exit 1; }
+jq -cn --arg rev "$candidate" --arg id "$build_id" --arg version "$release" \
+    '{metadata_version:"1.1",compat_version:"1.0",supported_devices:["linkfog,ala1"],ala1_layout:"gpt-v1",ala1_build:$id,version:{dist:"iStoreOS",version:$version,revision:$rev,target:"rockchip/armv8",board:"linkfog_ala1"}}' > "$diag/metadata.json"
+"$fwtool" -I "$diag/metadata.json" "ota/$update"
+"$fwtool" -i "$diag/readback.json" "ota/$update"
+cmp "$diag/metadata.json" "$diag/readback.json"
+"$fwtool" -T -i /dev/null "ota/$update" | cmp - "$img.gz"
+ota_sha=$(sha256sum "ota/$update" | cut -d' ' -f1)
+printf '[ALA1-%s](%s)\nSHA256: %s\n' "$build_id" "$update" "$ota_sha" > ota/version.latest.v2
+printf '%s\n' "$build_id" > ota/version.index.v2
+cp "$diag/metadata.json" ota/
+cp "$diag/ala1-apps.txt" .
+printf '%s\n' 'The ota/ file is for linkfog,ala1 sysupgrade only. Keep settings and back up first. Never force an upgrade.' >> READ-ME-FIRST.txt
+(cd ota && sha256sum "$update" metadata.json version.latest.v2 version.index.v2 > SHA256SUMS-ota && sha256sum -c SHA256SUMS-ota)
 if [[ -n ${GITHUB_OUTPUT:-} ]]; then
     echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
 fi

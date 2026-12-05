@@ -11,7 +11,7 @@ import zlib
 M = 1024 * 1024
 SIZE = 1024 * M
 LAST = SIZE // 512 - 1
-IMAGE = "istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v7-autogrow.img.gz"
+IMAGE = "istoreos-25.12-linkfog-ala1-emmc-gpt-squashfs-v8-autogrow.img.gz"
 UBOOT = "82ff36c1d31f3ee46191ef20e4a13221aa1b6cf0ad02b19ea2f4103a7966ab6f"
 PARTS = [("BOOT", 32, 128), ("rootfs", 160, 512), ("rootfs_data", 672, 351)]
 
