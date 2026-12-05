@@ -120,7 +120,16 @@ def publish(run_id):
                  "* 含 iStore、QuickStart、风扇应用等 23 个 LuCI 应用，不含 OLED。风扇控制取决于硬件驱动。\n"
                  "* 已完成构建和镜像离线校验，未随发布自动执行实机刷机。校验值见 SHA256SUMS 和 SHA256SUMS-ota。")
         args = ["--repo", REPO]
-        gh("release", "create", tag, *args, "--draft", "--target", revision, "--notes", notes,
+        # Pin the tag separately. Passing an older SHA as target_commitish
+        # can require workflow-write access, even if that tag already exists.
+        ref = "refs/tags/" + tag
+        tags = [t for t in api("git/matching-refs/tags/" + tag) if t["ref"] == ref]
+        if not tags:
+            check(api("branches/" + BRANCH)["commit"]["sha"] == revision,
+                  "branch advanced; an exact reviewed tag is required")
+            gh("api", "--method", "POST", f"repos/{REPO}/git/refs", "-f", "ref=" + ref, "-f", "sha=" + revision)
+        check(api("git/ref/tags/" + tag)["object"]["sha"] == revision, "tag revision")
+        gh("release", "create", tag, *args, "--draft", "--verify-tag", "--notes", notes,
            "--title", "Linkfog ALA1 · iStoreOS 25.12 · " + ident, *map(str, sorted(dest.iterdir())))
         draft = json.loads(gh("release", "view", tag, *args, "--json", "assets,isDraft"))
         check(draft["isDraft"] and {a["name"]: a["size"] for a in draft["assets"]} ==
